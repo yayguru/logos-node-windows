@@ -9,32 +9,28 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-informational)
 ![Network](https://img.shields.io/badge/network-testnet-orange)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-![Status](https://img.shields.io/badge/status-unofficial%20community%20build-lightgrey)
+![Status](https://img.shields.io/badge/status-unofficial%20build-lightgrey)
 
 > [!WARNING]
-> **Unofficial community build for the Logos testnet.** Not affiliated with, endorsed by or supported by the Logos project,
+> **Unofficial build for the Logos testnet.** Not affiliated with, endorsed by or supported by the Logos project,
 > IFT or the logos-blockchain maintainers. Provided "as is", without warranty. Testnet coins have no guaranteed value and the
 > network may be reset. Only download releases from this repository's [Releases page](https://github.com/yayguru/logos-node-windows/releases)
 > and check the SHA-256. See [Disclaimer](#disclaimer).
-
-```
-   _     ___   ____  ___  ____    _   _  ___  ____  _____
-  | |   / _ \ / ___|/ _ \/ ___|  | \ | |/ _ \|  _ \| ____|
-  | |  | | | | |  _| | | \___ \  |  \| | | | | | | |  _|
-  | |__| |_| | |_| | |_| |___) | | |\  | |_| | |_| | |___
-  |_____\___/ \____|\___/|____/  |_| \_|\___/|____/|_____|
-        for Windows  -  native full node, no WSL, no Docker
-```
 
 **[Download the latest release](https://github.com/yayguru/logos-node-windows/releases/latest)** |
 [Install](#install-users) | [Features](#features) | [Updates](#how-updates-work-signed-manifest) |
 [Security](SECURITY.md) | [Build from source](#build-from-source) | [Changelog](CHANGELOG.md)
 
-An **unofficial, community-made native Windows build of the Logos blockchain full node** (no WSL, no Docker), packaged
+An **unofficial native Windows build of the Logos blockchain full node** (no WSL, no Docker), packaged
 with a menu-driven control panel. It runs a real full node: it syncs and validates the chain, takes part in the P2P
 network and can optionally mine, claim rewards, send/receive coins and inscribe data. Updates are signed and verified.
 
 Unzip, double-click `LogosNode.bat`, and pick **full node** or **mine only** (outbound-only node, no admin rights).
+
+> Prefer running the node inside **Logos Basecamp**? An unofficial Windows build of the Basecamp blockchain module and app is
+> available: see the [user guide](https://github.com/yayguru/logos-blockchain-ui/blob/windows-x86_64/WINDOWS.md).
+
+Maintainer: OPDE.
 
 > The node itself is the upstream open-source `logos-blockchain-node`, built for Windows from the
 > upstream tag with a small portability patch and the node fixes listed in the changelog (see [Build from source](#build-from-source)). "Logos" is used only to
@@ -159,6 +155,6 @@ Exception, and the winpthreads licence). All their licence texts and the LGPL re
 `app/THIRD-PARTY-NOTICES.txt` and must ship with every binary release.
 
 ## Disclaimer
-Unofficial community software for the Logos **testnet**, provided "as is", without warranty of any kind (see [LICENSE](LICENSE)).
+Unofficial software for the Logos **testnet**, provided "as is", without warranty of any kind (see [LICENSE](LICENSE)).
 Not affiliated with or endorsed by the Logos project. Testnet coins have no guaranteed value and the network may be reset. Mining uses a lot of CPU and power. Inscriptions and transfers are
 public, permanent and final. You are responsible for your keys and backups. Use at your own risk.
