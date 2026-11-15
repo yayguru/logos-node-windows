@@ -1,0 +1,300 @@
+From ed06c3a164ea2288380c162105ca1d728cf1eb55 Mon Sep 17 00:00:00 2001
+From: gusto <bacvinka@gmail.com>
+Date: Mon, 2 Nov 2026 10:03:50 -0500
+Subject: [PATCH 1/4] wallet: share voucher paths between per-block states
+
+(cherry picked from commit 75b91cd1fcd74a36d51bf2bca5b778693b1358ea)
+---
+ mmr/src/lib.rs    | 123 +++++++++++++++++++++++++++++++++++++++++++++-
+ mmr/src/path.rs   |   7 ++-
+ wallet/src/lib.rs |  55 +++++++++++++++------
+ 3 files changed, 166 insertions(+), 19 deletions(-)
+
+diff --git a/mmr/src/lib.rs b/mmr/src/lib.rs
+index 6f4d200f6..414175c2c 100644
+--- a/mmr/src/lib.rs
++++ b/mmr/src/lib.rs
+@@ -8,7 +8,7 @@ use rpds::StackSync;
+ mod path;
+ 
+ pub use path::{MerklePath, MerklePathError, is_left_child};
+-use path::{update_paths_above_merge, update_paths_at_merge};
++use path::{sibling_height, update_paths_above_merge, update_paths_at_merge};
+ 
+ const EMPTY_VALUE: Fr = Fr::ZERO;
+ /// Largest supported MMR height, including leaves at height one.
+@@ -162,6 +162,86 @@ where
+         &self,
+         elem: T,
+         paths: &mut [MerklePath],
++    ) -> Result<(Self, MerklePath), PushWithPathsError> {
++        self.push_with_paths_impl(elem, paths, true)
++    }
++
++    /// Like [`Self::push_with_paths`], but only applies the updates that
++    /// settle a sibling for good: those where the new leaf completes the
++    /// sibling subtree of a tracked path. The sibling covering the partially
++    /// filled subtree at the right edge of the tree, which changes on every
++    /// push, is left stale; [`Self::refresh_path`] brings it up to date.
++    ///
++    /// Only paths for which [`Self::push_settles`] holds are changed, so
++    /// callers can pass just those and share the rest between versions.
++    pub fn push_with_settled_paths(
++        &self,
++        elem: T,
++        paths: &mut [MerklePath],
++    ) -> Result<(Self, MerklePath), PushWithPathsError> {
++        self.push_with_paths_impl(elem, paths, false)
++    }
++
++    /// Whether [`Self::push_with_settled_paths`] changes the path of the leaf
++    /// at `leaf_index`, i.e. whether the next leaf completes its sibling
++    /// subtree.
++    #[must_use]
++    pub fn push_settles(&self, leaf_index: usize) -> bool {
++        let new_leaf_index = self.len();
++        leaf_index < new_leaf_index
++            && sibling_height(new_leaf_index, leaf_index) <= new_leaf_index.trailing_ones() as usize
++    }
++
++    /// Bring a path kept by [`Self::push_with_settled_paths`] up to date, so
++    /// that it is valid against [`Self::frontier_root`].
++    ///
++    /// Only the sibling covering the latest leaves can be stale: siblings on
++    /// the left are complete when the path is created, siblings on the right
++    /// are settled when they complete and are empty before they get any leaf.
++    pub fn refresh_path(&self, path: &mut MerklePath) -> Result<(), MerklePathError> {
++        path.validate_for_height(MAX_HEIGHT)?;
++        let len = self.len();
++        path.validate_leaf_index(len)?;
++
++        let last_leaf_index = len - 1;
++        if path.leaf_index() == last_leaf_index {
++            return Ok(());
++        }
++        let height = sibling_height(path.leaf_index(), last_leaf_index);
++
++        // The sibling subtree at `height` holds the latest leaves. Unless it is
++        // complete (and therefore already settled), its leaves are covered by
++        // the peaks lower than `height`.
++        let mut peaks = self
++            .roots
++            .iter()
++            .take_while(|peak| usize::from(peak.height) < height);
++        let Some(first) = peaks.next() else {
++            return Ok(());
++        };
++        let (mut root, mut root_height) = (first.root, first.height);
++        for peak in peaks {
++            while root_height < peak.height {
++                root = Hash::compress(&[root, empty_subtree_root::<Hash>(root_height)]);
++                root_height += 1;
++            }
++            root = Hash::compress(&[peak.root, root]);
++            root_height += 1;
++        }
++        while usize::from(root_height) < height {
++            root = Hash::compress(&[root, empty_subtree_root::<Hash>(root_height)]);
++            root_height += 1;
++        }
++
++        path.set_sibling(height, root);
++        Ok(())
++    }
++
++    fn push_with_paths_impl(
++        &self,
++        elem: T,
++        paths: &mut [MerklePath],
++        update_above_merge: bool,
+     ) -> Result<(Self, MerklePath), PushWithPathsError> {
+         if self.roots.peek().is_some_and(|r| r.height == MAX_HEIGHT) {
+             return Err(PushWithPathsError::MmrFull(MmrFull));
+@@ -212,7 +292,7 @@ where
+         update_paths_above_merge::<Hash, MAX_HEIGHT>(
+             last_root,
+             roots.iter().copied(),
+-            paths,
++            if update_above_merge { paths } else { &mut [] },
+             &mut new_path,
+         );
+ 
+@@ -727,6 +807,45 @@ mod test {
+         }
+     }
+ 
++    #[test]
++    fn test_settled_paths_refresh_to_push_with_paths() {
++        const HEIGHT: u8 = 8;
++        let mut full = <MerkleMountainRange<TestFr, ZkHasher, HEIGHT>>::new();
++        let mut settled = <MerkleMountainRange<TestFr, ZkHasher, HEIGHT>>::new();
++        let mut full_paths: Vec<MerklePath> = Vec::new();
++        let mut settled_paths: Vec<MerklePath> = Vec::new();
++
++        for i in 0u64..100 {
++            let elem = || TestFr::from(i.to_le_bytes().as_ref());
++
++            let (new_full, new_path) = full.push_with_paths(elem(), &mut full_paths).unwrap();
++            full = new_full;
++            full_paths.push(new_path);
++
++            let mut changed: Vec<MerklePath> = settled_paths
++                .iter()
++                .filter(|path| settled.push_settles(path.leaf_index()))
++                .cloned()
++                .collect();
++            let (new_settled, new_path) = settled
++                .push_with_settled_paths(elem(), &mut changed)
++                .unwrap();
++            for path in changed {
++                let leaf_index = path.leaf_index();
++                settled_paths[leaf_index] = path;
++            }
++            settled = new_settled;
++            settled_paths.push(new_path);
++
++            assert_eq!(full.frontier_root(), settled.frontier_root());
++            for (full_path, settled_path) in full_paths.iter().zip(&settled_paths) {
++                let mut refreshed = settled_path.clone();
++                settled.refresh_path(&mut refreshed).unwrap();
++                assert_eq!(&refreshed, full_path, "leaf {}", full_path.leaf_index());
++            }
++        }
++    }
++
+     #[test]
+     fn test_deserialization_rejects_unsupported_mmr_height() {
+         type ValidMmr = MerkleMountainRange<TestFr, ZkHasher, 1>;
+diff --git a/mmr/src/path.rs b/mmr/src/path.rs
+index a95aad719..0222e9bfb 100644
+--- a/mmr/src/path.rs
++++ b/mmr/src/path.rs
+@@ -95,6 +95,11 @@ impl MerklePath {
+     pub fn siblings(&self) -> &[Fr] {
+         self.siblings.as_slice()
+     }
++
++    /// Set the root of the sibling subtree at `height`.
++    pub(crate) fn set_sibling(&mut self, height: usize, root: Fr) {
++        self.siblings[height - 1] = root;
++    }
+ }
+ 
+ /// A malformed or incompatible MMR path.
+@@ -232,7 +237,7 @@ const fn are_siblings_at(a: usize, b: usize, height: usize) -> bool {
+ }
+ 
+ /// The unique height at which leaves `a` and `b` are siblings.
+-const fn sibling_height(a: usize, b: usize) -> usize {
++pub const fn sibling_height(a: usize, b: usize) -> usize {
+     (a ^ b).bit_width() as usize
+ }
+ 
+diff --git a/wallet/src/lib.rs b/wallet/src/lib.rs
+index 285564de6..f483a4c32 100644
+--- a/wallet/src/lib.rs
++++ b/wallet/src/lib.rs
+@@ -162,7 +162,11 @@ pub struct WalletState {
+     pub epoch: Epoch,
+     /// MMR of all voucher commitments included in the chain
+     pub vouchers: MerkleMountainRange<VoucherCm, ZkHasher>,
+-    /// All **tracked** voucher merkle paths up to the current block
++    /// All **tracked** voucher merkle paths up to the current block.
++    ///
++    /// Paths are only updated when a sibling settles, so the sibling covering
++    /// the latest vouchers may be stale; see
++    /// [`MerkleMountainRange::refresh_path`].
+     pub voucher_paths: VoucherPaths,
+     /// A snapshot of **tracked** voucher merkle paths,
+     /// updated at the first block of each epoch.
+@@ -447,6 +451,17 @@ impl WalletState {
+         })
+     }
+ 
++    /// Tracked voucher paths brought up to date with [`Self::vouchers`].
++    fn refreshed_voucher_paths(&self) -> Result<VoucherPaths, WalletError> {
++        let mut paths = rpds::HashTrieMapSync::new_sync();
++        for (cm, path) in &self.voucher_paths {
++            let mut path = path.clone();
++            self.vouchers.refresh_path(&mut path)?;
++            paths.insert_mut(*cm, path);
++        }
++        Ok(paths)
++    }
++
+     /// Apply the voucher commitment from the block to the wallet state.
+     ///
+     /// Returns:
+@@ -468,38 +483,41 @@ impl WalletState {
+     > {
+         // Snapshot voucher paths if epoch is advancing
+         let snapshot = if block.epoch > self.epoch {
+-            self.voucher_paths.clone()
++            self.refreshed_voucher_paths()?
+         } else {
+             self.voucher_paths_snapshot.clone()
+         };
+ 
+         // Filter out vouchers that have been claimed/finalized.
+         // `known_vouchers` always reflects the latest set of vouchers to be tracked.
+-        let (cms, mut paths): (Vec<VoucherCm>, Vec<MerklePath>) = self
+-            .voucher_paths
+-            .iter()
+-            .filter(|(cm, _)| known_vouchers.get(cm).is_some())
+-            .map(|(cm, path)| (*cm, path.clone()))
+-            .unzip();
++        // Of the rest, only the paths that the new voucher settles change: the
++        // others are shared with the parent's state.
++        let mut voucher_paths = self.voucher_paths.clone();
++        let mut settled: Vec<(VoucherCm, MerklePath)> = Vec::new();
++        for (cm, path) in &self.voucher_paths {
++            if known_vouchers.get(cm).is_none() {
++                voucher_paths.remove_mut(cm);
++            } else if self.vouchers.push_settles(path.leaf_index()) {
++                settled.push((*cm, path.clone()));
++            }
++        }
++        let (cms, mut paths): (Vec<VoucherCm>, Vec<MerklePath>) = settled.into_iter().unzip();
+ 
+-        // Push the new voucher to the MMR and update all tracked paths
++        // Push the new voucher to the MMR and update the settled paths
+         let (vouchers, new_path) = self
+             .vouchers
+-            .push_with_paths(block.voucher_cm, &mut paths)
++            .push_with_settled_paths(block.voucher_cm, &mut paths)
+             .map_err(|error| match error {
+                 lb_mmr::PushWithPathsError::MmrFull(_) => WalletError::VoucherMmrFull,
+                 lb_mmr::PushWithPathsError::InvalidTrackedPath(error) => error.into(),
+             })?;
+-
+-        // Rebuild the tracked voucher paths map with updated paths.
+-        let mut voucher_paths = rpds::HashTrieMapSync::new_sync();
+         for (cm, path) in cms.into_iter().zip(paths) {
+-            voucher_paths = voucher_paths.insert(cm, path);
++            voucher_paths.insert_mut(cm, path);
+         }
+ 
+         // Track the new voucher's path if it is owned by us
+         if known_vouchers.get(&block.voucher_cm).is_some() {
+-            voucher_paths = voucher_paths.insert(block.voucher_cm, new_path);
++            voucher_paths.insert_mut(block.voucher_cm, new_path);
+         }
+ 
+         Ok((vouchers, voucher_paths, snapshot))
+@@ -780,7 +798,12 @@ where
+         tip: HeaderId,
+         cm: &VoucherCm,
+     ) -> Result<Option<MerklePath>, WalletError> {
+-        Ok(self.wallet_state_at(tip)?.voucher_paths.get(cm).cloned())
++        let state = self.wallet_state_at(tip)?;
++        let Some(mut path) = state.voucher_paths.get(cm).cloned() else {
++            return Ok(None);
++        };
++        state.vouchers.refresh_path(&mut path)?;
++        Ok(Some(path))
+     }
+ 
+     pub fn balance(
+-- 
+2.47.3
+
