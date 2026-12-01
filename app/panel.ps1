@@ -40,7 +40,7 @@ $Data = Join-Path $Root 'data'
 $Ucfg = Join-Path $Data 'user_config.yaml'
 $Log  = Join-Path $Data 'node.log'
 $env:Path = (Join-Path $Root 'bin') + ';' + $env:Path
-$BuildNo = 11; $BuildName = 'v11'          # bumped on every release; the updater compares this number with the manifest
+$BuildNo = 13; $BuildName = 'v13'          # bumped on every release; the updater compares this number with the manifest
 $PauseFile = Join-Path $Data 'mining.paused' # exists = you pressed "Stop mining" (menu 5); the background helper then leaves mining off
 
 # CPU facts. Mining speed is limited by CPU threads, NOT by RAM (a thread needs very little memory).
@@ -1300,6 +1300,9 @@ function Set-Mining([bool]$on) {
 # Signed manifest: manifest.json + manifest.sig (RSA-3072 / SHA-256, public key below). Files are downloaded to update\stage, checked against
 # the sha256 in the manifest, the old files are backed up to update\backup-*, then swapped in. data\ (keys, chain, config) and the .ini settings file are never touched.
 $DefaultUpdateUrl = 'https://logos.ulti.mom/miner/manifest.json'
+# Build 13+: also check the signed manifest attached to the newest GitHub release; the higher valid build wins. Both are
+# verified with the same release key, so either copy is enough (and one host being down does not block updates).
+$DefaultUpdateUrls = @('https://github.com/yayguru/logos-node-windows/releases/latest/download/manifest.json', $DefaultUpdateUrl)
 $UpdPubMod = 'e47a89cfe99ef87dce43d0200bfbe353a1ed1c691ea778abe25011ea2be39e8b2dcc5d2b917a871d63f65670bfb8ae67350a102924b777c0335dc476fe3f1a30c6c02a97cfb95920d67c0e529eaf2dec53e0a2ae742ab2db7494efdb3e8aa73ef772d9390a233452d4d21316b61e1f254560ce32057a13dcfdb642eabcb39c7dab2f94945e272b79bdb4633fce09dc3b851a8d175668d9d8cc40a8b6277ef7dcd9d5928ab08f88f3e9b804e31f796cb9beef2ade71d4a54f931b79ea8ace0bf7154a81a86224eac5ded46aab5b19ad316b5967aac6bcbf4af6c8ed92822a7c541d5ce231991c346c69f318b534f20aeffd401e9c9cbfc1c179076ec18ed28c92735ce97bf3de4a83c84afd87607c0c10c1fb303da7991ebfa59f5c4a6a72fddc9176dc32d080826213e48538c20c16ec4600af05cdd54c79ec17530cb585ed652b554e4d7a2c641937017d42db40e0b6b6c8c203f602c6cde13d1820cabbb92434cfe2631e8edb1b6aebff9b787dcde457e8cf0f435c1e93d856f17d714fb82b'
 $UpdPubExp = '010001'
 $UpdDir = Join-Path $Root 'update'
@@ -1392,13 +1395,18 @@ function Start-After-Update {   # starts the node with the (new) panel file in a
 function Update-Menu([switch]$CheckOnly, [switch]$Yes) {
   Say '  ---- UPDATE (experimental) ----' Cyan
   $c = Load-Cfg
-  $url = $(if ($c.update_url) { $c.update_url } else { $DefaultUpdateUrl })
+  $urls = $(if ($c.update_url) { @($c.update_url) } else { $DefaultUpdateUrls })
   $localB = Local-Build
   Kv 'Installed' "build $localB ($BuildName)" White
-  Kv 'Source' $url DarkGray
   Say '  Checking (the manifest must carry the Logos Node for Windows release signature)...' DarkCyan
-  $mf = Get-Manifest $url
-  if (-not $mf.ok) { Say "  $($mf.msg)" Red; Upd-Log "check failed: $($mf.msg)"; return }
+  $mf = $null; $errs = @()
+  foreach ($u in $urls) {
+    $r = Get-Manifest $u
+    if (-not $r.ok) { $errs += "$u : $($r.msg)"; continue }
+    if (-not $mf -or [int]$r.m.build -gt [int]$mf.m.build) { $mf = $r; $url = $u }
+  }
+  if (-not $mf) { foreach ($e in $errs) { Say "  $e" Red }; Upd-Log "check failed: $($errs -join ' | ')"; return }
+  Kv 'Source' $url DarkGray
   $m = $mf.m
   Kv 'Latest' "build $($m.build) ($($m.name)), node $($m.node)" White
   if ($m.notes) { Kv 'What is new' ([string]$m.notes) Gray }
@@ -1539,6 +1547,25 @@ if ($args -contains '--restart') { Stop-Node; Start-Node; exit }
 if ($args -contains '--log') { Show-Log; exit }
 if ($args -contains '--full') { $c=Load-Cfg; $c.mode='full'; Save-Cfg $c; Start-Node; exit }
 if ($args -contains '--mine') { $c=Load-Cfg; $c.mode='mine'; Save-Cfg $c; Start-Node; exit }
+# Desktop shortcut "Update Logos Node" (build 13+): runs this folder's launcher with --update-button. Created once; delete it
+# and it is not created again (marker in update\). Never touches data\ or the settings file.
+function Ensure-UpdateShortcut {
+  try {
+    $mark = Join-Path $UpdDir 'shortcut-created'
+    if (Test-Path -LiteralPath $mark) { return }
+    $desk = [Environment]::GetFolderPath('Desktop'); if (-not $desk) { return }
+    $lp = Join-Path $Root $Launcher; if (-not (Test-Path -LiteralPath $lp)) { return }
+    New-Item -ItemType Directory -Force $UpdDir | Out-Null
+    $ws = New-Object -ComObject WScript.Shell
+    $sc = $ws.CreateShortcut((Join-Path $desk 'Update Logos Node.lnk'))
+    $sc.TargetPath = $lp; $sc.Arguments = '--update-button'; $sc.WorkingDirectory = $Root
+    $sc.Description = 'Logos Node for Windows (unofficial, maintainer OPDE): install the newest signed update in one click'
+    $sc.IconLocation = (Join-Path $env:SystemRoot 'System32\shell32.dll') + ',238'
+    $sc.Save()
+    Set-Content -LiteralPath $mark -Value (Get-Date -Format 's')
+    Say '  Added a desktop shortcut "Update Logos Node": one click installs the newest signed update.' DarkGray
+  } catch {}
+}
 function Show-Banner {
   Clear-Host
   Write-Host ''
@@ -1547,7 +1574,7 @@ function Show-Banner {
   Write-Host '  | |  | | | | |  _| | | \___ \ ' -NoNewline -ForegroundColor Blue; Write-Host ' |  \| | | | | | | |  _|  ' -ForegroundColor Magenta
   Write-Host '  | |__| |_| | |_| | |_| |___) |' -NoNewline -ForegroundColor Blue; Write-Host ' | |\  | |_| | |_| | |___ ' -ForegroundColor DarkMagenta
   Write-Host '  |_____\___/ \____|\___/|____/ ' -NoNewline -ForegroundColor DarkCyan; Write-Host ' |_| \_|\___/|____/|_____|' -ForegroundColor DarkMagenta
-  Write-Host '        ' -NoNewline; Write-Host 'for Windows' -NoNewline -ForegroundColor Yellow; Write-Host ('  -  Logos blockchain full node (testnet)  -  node 0.3.4, ' + $BuildName) -ForegroundColor DarkGray
+  Write-Host '        ' -NoNewline; Write-Host 'for Windows' -NoNewline -ForegroundColor Yellow; Write-Host ('  -  Logos blockchain full node (testnet)  -  node 0.4.0, ' + $BuildName) -ForegroundColor DarkGray
   Write-Host ('  ' + ('=' * 58)) -ForegroundColor DarkBlue
 }
 
@@ -1556,6 +1583,12 @@ if ($args -contains '--balance') { Show-Balance; exit }
 if ($args -contains '--mining-start') { Set-Mining $true; exit }
 if ($args -contains '--mining-stop') { Set-Mining $false; exit }
 if ($args -contains '--update-check') { Update-Menu -CheckOnly; exit }
+if ($args -contains '--update-button') {
+  # The desktop "Update Logos Node" shortcut: one click checks the signed manifest and, if a newer build exists, installs it
+  # (same verification, backup and automatic rollback as menu U), then opens the new panel. Up to date = short notice.
+  Update-Menu -Yes
+  Write-Host ''; Read-Host '  Press Enter to close' | Out-Null; exit
+}
 if ($args -contains '--update') { $script:updExit = $true; Update-Menu -Yes:($args -contains '--yes'); exit }
 if ($args -contains '--rollback') { Rollback-Menu -Yes:($args -contains '--yes'); exit }
 if ($args -contains '--version') { "build $(Local-Build) ($BuildName)"; exit }
@@ -1563,6 +1596,7 @@ if ($args -contains '--settings-file') { $IniName; exit }
 if ($args -contains '--inscribe') { Inscribe-Menu; exit }
 if ($args -contains '--send') { Send-Menu; exit }
 if ($args -contains '--receive') { Receive-Menu; exit }
+Ensure-UpdateShortcut
 $pause = $false
 $script:MenuMode = $true   # from here on a person is using this window (Focus-Panel may give it the keyboard focus back)
 while ($true) {

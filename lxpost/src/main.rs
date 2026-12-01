@@ -12,7 +12,7 @@ use lb_core::mantle::{
 use lb_keys::keys::Ed25519Key;
 use sha2::{Digest, Sha256};
 use std::env;
-use lb_core::mantle::{gas::{TxGasCalculator, MainnetGasProfile}, transactions::{GasPrices, tx_list::ops::OpsGasContext}};
+use lb_core::mantle::{gas::{Gas, GasProfile, TxGasCalculator}, transactions::{GasPrices, tx_list::ops::OpsGasContext}};
 use std::collections::HashMap;
 
 /// Inscription payload argument: "@path" = raw bytes of that file, otherwise hex.
@@ -25,6 +25,13 @@ fn key(path: &str) -> Ed25519Key {
     let b: [u8; 32] = hex::decode(j["ed25519_seed"].as_str().unwrap()).unwrap().try_into().unwrap();
     Ed25519Key::from_bytes(&b)
 }
+/// Testnet v0.4.0 era gas profile (node 0.4.0 `GAS_PROFILE`). Only used by `info` for the fee preview;
+/// the node's wallet prices the real transaction with the era in force.
+const GAS_PROFILE: GasProfile = GasProfile {
+    transfer: Gas::new(590), channel_config: Gas::new(56), channel_inscribe: Gas::new(56), channel_deposit: Gas::new(590),
+    channel_withdraw: Gas::new(56), channel_transfer: Gas::new(56), sdp_declare: Gas::new(646), sdp_withdraw: Gas::new(590),
+    sdp_active: Gas::new(590), leader_claim: Gas::new(580), claim_pow_reward: Gas::new(1),
+};
 fn main() {
     let a: Vec<String> = env::args().collect();
     match a[1].as_str() {
@@ -33,7 +40,7 @@ fn main() {
             let k = key(&a[2]);
             let pk = k.public_key();
             let cid: [u8; 32] = Sha256::new().chain_update(b"LXM1").chain_update(pk.as_bytes()).finalize().into();
-            let op = InscriptionOp { channel_id: ChannelId::from(cid), inscription: payload(&a[3]).try_into().expect("payload too large (max 1835008 bytes)"),
+            let op = InscriptionOp { channel_id: ChannelId::from(cid), inscription: lb_core::mantle::ops::channel::inscribe::Inscription::try_new(payload(&a[3]), 1_835_008u32).expect("payload too large (max 1835008 bytes)"),
                 parent: a.get(6).map(|h| MsgId::from(<[u8;32]>::try_from(hex::decode(h).unwrap()).unwrap())).unwrap_or(MsgId::root()), signer: pk.into_unverified() };
             eprintln!("channel_id={} msg_id={} signer={}", hex::encode(cid), op.id(), hex::encode(pk.as_bytes()));
             let body = WalletFundRequestBody { tip: None, tx_builder: MantleTxBuilder::new().extend_ops(vec![Op::ChannelInscribe(op)]).unwrap(),
@@ -85,10 +92,10 @@ fn main() {
         "info" => {
             // info <fund_response.json> <exec_price> <storage_price>
             let r: WalletFundResponseBody = serde_json::from_str(&std::fs::read_to_string(&a[2]).unwrap()).unwrap();
-            let ctx = OpsGasContext::new(HashMap::new(), HashMap::new(), GasPrices::new(a[3].parse().unwrap(), a[4].parse().unwrap()));
+            let ctx = OpsGasContext::new(HashMap::new(), HashMap::new(), GasPrices::new(a[3].parse().unwrap(), a[4].parse().unwrap()), GAS_PROFILE);
             let ops = r.funded_tx.by_ref();
-            let total = ops.total_gas_cost::<MainnetGasProfile>(&ctx).unwrap();
-            let eg = ops.execution_gas_consumption::<MainnetGasProfile>(&ctx).unwrap();
+            let total = ops.total_gas_cost(&ctx).unwrap();
+            let eg = ops.execution_gas_consumption(&ctx).unwrap();
             let sg = ops.storage_gas_consumption(&ctx).unwrap();
             println!("{}", serde_json::json!({"mandatory_fee": serde_json::to_value(&total).unwrap(), "execution_gas": serde_json::to_value(&eg).unwrap(), "storage_gas_bytes": serde_json::to_value(&sg).unwrap()}));
         }
