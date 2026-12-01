@@ -1,0 +1,2667 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 306ede3..7545ef1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -495,3 +495,6 @@ restriction = { level = "warn", priority = -1 }
+ # We use kebab case for features and package names, so we allow the non-snake lint
+ non_snake_case_features = { level = "allow" }
+ non_snake_case_packages = { level = "allow" }
++
++[patch."https://github.com/logos-blockchain/logos-blockchain-rust-rapidsnark.git"]
++rust-rapidsnark = { path = "../rust-rapidsnark/crates" }
+diff --git a/c-bindings/Cargo.toml b/c-bindings/Cargo.toml
+index 363a663..f42cab2 100644
+--- a/c-bindings/Cargo.toml
++++ b/c-bindings/Cargo.toml
+@@ -40,6 +40,8 @@ serde_json                    = { workspace = true }
+ serde_yaml                    = { workspace = true }
+ tempfile                      = { workspace = true }
+ tokio                         = { features = ["rt-multi-thread"], workspace = true }
++sha2                          = { version = "0.10", default-features = false, features = ["std"] }
++getrandom                     = { version = "0.2" }
+ 
+ [dev-dependencies]
+ serde_yaml  = { workspace = true }
+diff --git a/c-bindings/src/api/channel_ops.rs b/c-bindings/src/api/channel_ops.rs
+new file mode 100644
+index 0000000..49d2bdd
+--- /dev/null
++++ b/c-bindings/src/api/channel_ops.rs
+@@ -0,0 +1,1022 @@
++//! Channel inscription and withdrawal FFI, plus fee estimates.
++//!
++//! Inscriptions follow the same path as `lxpost`: build a `ChannelInscribe`
++//! op, fund it with `wallet_fund_tx` (`priority_fee_percent` default 12),
++//! sign with the dedicated Ed25519 channel key, and optionally submit. A
++//! `dry_run` request never funds or submits; it only returns the fee
++//! estimate and derived identifiers.
++
++use std::{
++    collections::HashMap,
++    ffi::{CStr, CString, c_char},
++    fs,
++    io::Write,
++    path::Path,
++};
++
++use lb_api_service::http::mempool;
++use lb_c_macros::panic_to_error;
++use lb_chain_service::api::CryptarchiaServiceApi;
++use lb_core::{
++    mantle::{
++        NoteId as CoreNoteId, Op, OpProof, SignedOps,
++        gas::{MainnetGasProfile, TxGasCalculator},
++        ledger::{Inputs, verification_mode::StandardMode},
++        ops::{
++            OpRef,
++            channel::{
++                ChannelId, MsgId,
++                inscribe::InscriptionOp,
++                withdraw::ChannelWithdrawOp,
++            },
++        },
++        traits::{Hashable, MantleTx},
++        transactions::{
++            GasPrices, MantleTxBuilder, OpProofs,
++            states::Unverified,
++            tx_list::ops::OpsGasContext,
++        },
++    },
++    proofs::channel_multi_sig_proof::{ChannelMultiSigProof, IndexedSignatures},
++};
++use lb_groth16::fr_from_bytes;
++use lb_http_api_common::bodies::{
++    mantle::GasPricesResponseBody,
++    wallet::fund::{WalletFundRequestBody, WalletFundResponseBody},
++};
++use lb_key_management_system_keys::keys::{Ed25519Key, Ed25519PublicKey, ZkPublicKey};
++use lb_node::{RuntimeServiceId, generic_services::CryptarchiaService};
++use serde::Deserialize;
++use serde_json::{Value as JsonValue, json};
++use sha2::{Digest, Sha256};
++
++use crate::{
++    LogosBlockchainNode,
++    api::{
++        cryptarchia::get_cryptarchia_info_sync,
++        free_cstring,
++        wallet::wallet_fund_tx_sync,
++    },
++    errors::{OperationStatus, OperationStatusCode},
++    result::{FfiStatusResult, StatusResult},
++    return_error_if_null_pointer, unwrap_or_return_error,
++};
++
++/// Execution gas of a ChannelInscribe op plus the appended fee transfer.
++pub const INSCRIBE_EXEC_GAS: u64 = 56 + 590;
++/// Measured extra storage bytes a funded inscription tx adds around the payload.
++pub const INSCRIBE_TX_OVERHEAD_BYTES: u64 = 369;
++/// Protocol payload limit used by `lxpost` / LogosMiner (1.75 MiB).
++pub const MAX_INSCRIPTION_BYTES: usize = 1_835_008;
++/// Default priority reserve, same as lxpost / the official wallet and Zone SDK.
++pub const DEFAULT_PRIORITY_FEE_PERCENT: u64 = 12;
++
++pub type FfiJsonResult = FfiStatusResult<*mut c_char>;
++
++#[derive(Debug, Deserialize)]
++struct ChannelKeyFile {
++    ed25519_seed: String,
++    #[serde(default)]
++    #[allow(dead_code)]
++    public: Option<String>,
++}
++
++#[derive(Debug, Deserialize, Default)]
++struct InscribeRequest {
++    /// Path to an lxpost-style channel key file (`ed25519_seed`, never logged).
++    #[serde(default)]
++    channel_key_path: Option<String>,
++    /// Raw 64-char hex Ed25519 seed. Prefer `channel_key_path` so the seed is
++    /// not carried in RPC logs; accepted for tests and non-file callers.
++    #[serde(default)]
++    channel_key_seed_hex: Option<String>,
++    /// Hex-encoded payload. Mutually exclusive with `payload_path`.
++    #[serde(default)]
++    payload_hex: Option<String>,
++    /// Read raw payload bytes from this path (`@file` in lxpost).
++    #[serde(default)]
++    payload_path: Option<String>,
++    /// 64-char hex zk public key that funds the fee.
++    #[serde(default)]
++    funding_public_key: Option<String>,
++    /// Optional change key; defaults to the funding key.
++    #[serde(default)]
++    change_public_key: Option<String>,
++    /// Optional absolute fee cap; defaults to the estimate.
++    #[serde(default)]
++    max_tx_fee: Option<u64>,
++    /// Optional parent message id (64 hex). Default: channel tip, or root.
++    #[serde(default)]
++    parent_msg_id: Option<String>,
++    /// Optional explicit channel id (64 hex). Default: LXM1(channel public key).
++    #[serde(default)]
++    channel_id: Option<String>,
++    #[serde(default)]
++    priority_fee_percent: Option<u64>,
++    /// When true, never fund or submit; return the fee estimate only.
++    #[serde(default)]
++    dry_run: bool,
++    /// Optional gas prices so an estimate can run without a node (tests).
++    #[serde(default)]
++    execution_base_gas_price: Option<u64>,
++    #[serde(default)]
++    storage_gas_price: Option<u64>,
++}
++
++#[derive(Debug, Deserialize, Default)]
++struct WithdrawRequest {
++    #[serde(default)]
++    channel_key_path: Option<String>,
++    #[serde(default)]
++    channel_key_seed_hex: Option<String>,
++    #[serde(default)]
++    channel_id: Option<String>,
++    #[serde(default)]
++    input_note_ids: Vec<String>,
++    #[serde(default)]
++    funding_public_key: Option<String>,
++    #[serde(default)]
++    change_public_key: Option<String>,
++    #[serde(default)]
++    max_tx_fee: Option<u64>,
++    /// Index of the signing key in the channel's accredited key list (default 0).
++    #[serde(default)]
++    accredited_key_index: Option<u16>,
++    #[serde(default)]
++    priority_fee_percent: Option<u64>,
++    #[serde(default)]
++    dry_run: bool,
++    #[serde(default)]
++    execution_base_gas_price: Option<u64>,
++    #[serde(default)]
++    storage_gas_price: Option<u64>,
++}
++
++/// LXM1 channel id: sha256("LXM1" || ed25519 public key).
++#[must_use]
++pub fn lxm1_channel_id(public_key: &[u8]) -> [u8; 32] {
++    Sha256::new()
++        .chain_update(b"LXM1")
++        .chain_update(public_key)
++        .finalize()
++        .into()
++}
++
++/// LogosMiner / lxpost fee estimate: exec gas + storage, then +priority%.
++#[must_use]
++pub fn estimate_inscribe_fee(payload_bytes: u64, execution_price: u64, storage_price: u64, priority_percent: u64) -> u64 {
++    let mandatory = INSCRIBE_EXEC_GAS
++        .saturating_mul(execution_price)
++        .saturating_add((payload_bytes.saturating_add(INSCRIBE_TX_OVERHEAD_BYTES)).saturating_mul(storage_price));
++    mandatory.saturating_add(div_ceil(mandatory.saturating_mul(priority_percent), 100))
++}
++
++/// Withdraw is a ChannelWithdraw op (56 gas × transfer threshold, default 1)
++/// plus the same fee-transfer and storage overhead model as an inscription
++/// of comparable metadata size (note ids only).
++#[must_use]
++pub fn estimate_withdraw_fee(note_count: u64, execution_price: u64, storage_price: u64, priority_percent: u64) -> u64 {
++    let exec = (56u64.saturating_add(590)).saturating_mul(execution_price);
++    // 32 bytes per note id plus the same funded-tx envelope.
++    let storage = (note_count.saturating_mul(32).saturating_add(INSCRIBE_TX_OVERHEAD_BYTES))
++        .saturating_mul(storage_price);
++    let mandatory = exec.saturating_add(storage);
++    mandatory.saturating_add(div_ceil(mandatory.saturating_mul(priority_percent), 100))
++}
++
++const fn div_ceil(num: u64, den: u64) -> u64 {
++    if den == 0 {
++        return 0;
++    }
++    num.div_ceil(den)
++}
++
++fn status_err(code: OperationStatusCode, msg: impl Into<String>) -> OperationStatus {
++    OperationStatus::error(code, msg.into())
++}
++
++fn parse_hex32(s: &str, what: &str) -> Result<[u8; 32], OperationStatus> {
++    let trimmed = s.trim().trim_start_matches("0x").trim_start_matches("0X");
++    let bytes = hex::decode(trimmed).map_err(|e| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("Invalid {what} (hex): {e}"),
++        )
++    })?;
++    bytes.try_into().map_err(|_| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("Invalid {what} (64 hex characters required)."),
++        )
++    })
++}
++
++fn load_channel_key(path: Option<&str>, seed_hex: Option<&str>) -> Result<Ed25519Key, OperationStatus> {
++    let seed = if let Some(hex_s) = seed_hex.filter(|s| !s.trim().is_empty()) {
++        parse_hex32(hex_s, "channel_key_seed_hex")?
++    } else if let Some(path) = path.filter(|s| !s.trim().is_empty()) {
++        let text = fs::read_to_string(path).map_err(|e| {
++            status_err(
++                OperationStatusCode::ValidationError,
++                format!("Cannot read channel key file: {e}"),
++            )
++        })?;
++        let parsed: ChannelKeyFile = serde_json::from_str(&text).map_err(|e| {
++            status_err(
++                OperationStatusCode::ValidationError,
++                format!("Invalid channel key file: {e}"),
++            )
++        })?;
++        parse_hex32(&parsed.ed25519_seed, "ed25519_seed")?
++    } else {
++        return Err(status_err(
++            OperationStatusCode::ValidationError,
++            "channel_key_path or channel_key_seed_hex is required.",
++        ));
++    };
++    Ok(Ed25519Key::from_bytes(&seed))
++}
++
++fn read_payload(req: &InscribeRequest) -> Result<Vec<u8>, OperationStatus> {
++    if let Some(path) = req.payload_path.as_deref().filter(|s| !s.trim().is_empty()) {
++        return fs::read(path).map_err(|e| {
++            status_err(
++                OperationStatusCode::ValidationError,
++                format!("Cannot read payload file: {e}"),
++            )
++        });
++    }
++    if let Some(hex_s) = req.payload_hex.as_deref().filter(|s| !s.trim().is_empty()) {
++        let trimmed = hex_s.trim().trim_start_matches("0x").trim_start_matches("0X");
++        return hex::decode(trimmed).map_err(|e| {
++            status_err(
++                OperationStatusCode::ValidationError,
++                format!("Invalid payload_hex: {e}"),
++            )
++        });
++    }
++    Err(status_err(
++        OperationStatusCode::ValidationError,
++        "payload_hex or payload_path is required.",
++    ))
++}
++
++fn parse_zk_key(hex_s: &str, what: &str) -> Result<ZkPublicKey, OperationStatus> {
++    serde_json::from_value(json!(hex_s.trim().trim_start_matches("0x").trim_start_matches("0X")))
++        .map_err(|e| status_err(OperationStatusCode::ValidationError, format!("Invalid {what}: {e}")))
++}
++
++fn json_cstring(value: &JsonValue) -> StatusResult<CString> {
++    let s = serde_json::to_string(value).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Failed to serialize JSON: {e}"),
++        )
++    })?;
++    CString::new(s).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Failed to create CString: {e}"),
++        )
++    })
++}
++
++fn ident_json(key: &Ed25519Key, channel_id: Option<[u8; 32]>) -> JsonValue {
++    let pk = key.public_key();
++    let pk_bytes = pk.as_bytes();
++    let cid = channel_id.unwrap_or_else(|| lxm1_channel_id(pk_bytes));
++    json!({
++        "signer": hex::encode(pk_bytes),
++        "channel_id": hex::encode(cid),
++    })
++}
++
++pub(crate) fn get_gas_prices_sync(
++    node: &LogosBlockchainNode,
++) -> StatusResult<GasPricesResponseBody> {
++    let runtime_handle = node.get_runtime_handle()?;
++    let info = get_cryptarchia_info_sync(node)?;
++    let tip = info.cryptarchia_info.tip;
++    let overwatch = node.get_overwatch_handle();
++    runtime_handle.block_on(async {
++        let chain_api = CryptarchiaServiceApi::<CryptarchiaService<RuntimeServiceId>>::from_overwatch_handle(
++            overwatch,
++        )
++        .await;
++        let ledger = chain_api.get_ledger_state(tip).await.map_err(|e| {
++            status_err(
++                OperationStatusCode::ServiceError,
++                format!("Failed to get ledger state: {e}"),
++            )
++        })?;
++        let Some(ledger) = ledger else {
++            return Err(status_err(
++                OperationStatusCode::NotFound,
++                "Ledger state not found for tip.",
++            ));
++        };
++        let prices = ledger.get_gas_prices();
++        Ok(GasPricesResponseBody {
++            tip,
++            execution_base_gas_price: prices.execution_base_gas_price,
++            storage_gas_price: prices.storage_gas_price,
++        })
++    })
++}
++
++fn resolve_prices(
++    node: Option<&LogosBlockchainNode>,
++    exec: Option<u64>,
++    storage: Option<u64>,
++) -> StatusResult<(u64, u64, Option<String>)> {
++    if let (Some(ep), Some(sp)) = (exec, storage) {
++        return Ok((ep, sp, None));
++    }
++    let node = node.ok_or_else(|| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            "Gas prices are required when the node is not running (set execution_base_gas_price and storage_gas_price, or start the node).",
++        )
++    })?;
++    let prices = get_gas_prices_sync(node)?;
++    Ok((
++        u64::from(prices.execution_base_gas_price.into_inner()),
++        u64::from(prices.storage_gas_price.into_inner()),
++        Some(hex::encode(prices.tip.as_ref())),
++    ))
++}
++
++fn channel_tip_parent(
++    node: Option<&LogosBlockchainNode>,
++    channel_id: ChannelId,
++    explicit: Option<&str>,
++) -> StatusResult<MsgId> {
++    if let Some(hex_s) = explicit.filter(|s| !s.trim().is_empty()) {
++        return Ok(MsgId::from(parse_hex32(hex_s, "parent_msg_id")?));
++    }
++    let Some(node) = node else {
++        return Ok(MsgId::root());
++    };
++    match crate::api::channel::get_channel_state_sync(node, channel_id) {
++        Ok(json_c) => {
++            let text = json_c.to_string_lossy();
++            if let Ok(v) = serde_json::from_str::<JsonValue>(&text)
++                && let Some(tip) = v.get("tip_message").and_then(JsonValue::as_str)
++                && let Ok(bytes) = parse_hex32(tip, "tip_message")
++            {
++                return Ok(MsgId::from(bytes));
++            }
++            Ok(MsgId::root())
++        }
++        Err(err) => {
++            // A missing channel is fine: the first inscription uses the root parent.
++            if matches!(err.code, OperationStatusCode::NotFound) {
++                Ok(MsgId::root())
++            } else {
++                Err(err)
++            }
++        }
++    }
++}
++
++/// Library gas check used in tests: inscription-only execution gas is 56.
++fn inscription_execution_gas(payload: &[u8], signer: Ed25519PublicKey, ep: u64, sp: u64) -> Result<u64, OperationStatus> {
++    let inscription = payload
++        .to_vec()
++        .try_into()
++        .map_err(|e| status_err(OperationStatusCode::ValidationError, format!("{e}")))?;
++    let op = InscriptionOp {
++        channel_id: ChannelId::from([0u8; 32]),
++        inscription,
++        parent: MsgId::root(),
++        signer: signer.into_unverified(),
++    };
++    let builder = MantleTxBuilder::new()
++        .extend_ops(vec![Op::ChannelInscribe(op)])
++        .map_err(|e| status_err(OperationStatusCode::ValidationError, format!("{e}")))?;
++    let tx = builder
++        .clone()
++        .build()
++        .map_err(|e| status_err(OperationStatusCode::ValidationError, format!("{e}")))?;
++    let ctx = OpsGasContext::new(HashMap::new(), HashMap::new(), GasPrices::new(ep, sp));
++    let exec = tx
++        .op_refs()
++        .execution_gas_consumption::<MainnetGasProfile>(&ctx)
++        .map_err(|e| status_err(OperationStatusCode::RuntimeError, format!("{e}")))?;
++    Ok(exec.into_inner())
++}
++
++fn submit_signed_json(node: &LogosBlockchainNode, signed: &JsonValue) -> StatusResult<String> {
++    let signed_tx: SignedOps<Unverified, StandardMode> =
++        serde_json::from_value(signed.clone()).map_err(|e| {
++            status_err(
++                OperationStatusCode::ValidationError,
++                format!("Failed to parse signed transaction: {e}"),
++            )
++        })?;
++    let preverified = signed_tx.preverify().map_err(|e| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("Failed to preverify signed transaction: {e}"),
++        )
++    })?;
++    let transaction_hash = preverified.hash();
++    let runtime_handle = node.get_runtime_handle()?;
++    runtime_handle
++        .block_on(async { mempool::add_tx(node.get_overwatch_handle(), preverified, Hashable::hash).await })
++        .map_err(|e| {
++            status_err(
++                OperationStatusCode::DynError,
++                format!("Failed to add transaction to mempool: {e}"),
++            )
++        })?;
++    Ok(hex::encode(transaction_hash.0))
++}
++
++fn sign_inscribe(key: &Ed25519Key, funded: &WalletFundResponseBody) -> StatusResult<(JsonValue, String, String)> {
++    let tx = &funded.funded_tx;
++    let hash = tx.hash();
++    let sig = key.sign_payload(hash.as_signing_bytes());
++    let mut proofs = OpProofs::empty();
++    for op in tx.op_refs() {
++        match op {
++            OpRef::ChannelInscribe(_) => proofs
++                .try_push(OpProof::Ed25519Sig(sig.clone()))
++                .map_err(|e| status_err(OperationStatusCode::RuntimeError, format!("{e}")))?,
++            OpRef::Transfer(_) => {
++                let proof = funded.transfer_proof.clone().ok_or_else(|| {
++                    status_err(
++                        OperationStatusCode::RuntimeError,
++                        "Funded transaction is missing the fee-transfer proof.",
++                    )
++                })?;
++                proofs
++                    .try_push(proof)
++                    .map_err(|e| status_err(OperationStatusCode::RuntimeError, format!("{e}")))?;
++            }
++            other => {
++                return Err(status_err(
++                    OperationStatusCode::ValidationError,
++                    format!("Unexpected op in funded inscription tx: {other:?}"),
++                ));
++            }
++        }
++    }
++    let signed: SignedOps<Unverified, StandardMode> = SignedOps::from_parts(tx.clone(), proofs)
++        .map_err(|e| status_err(OperationStatusCode::RuntimeError, format!("unprovable: {e}")))?;
++    let json = serde_json::to_value(&signed).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Failed to serialize signed tx: {e}"),
++        )
++    })?;
++    Ok((json, format!("{hash}"), hex::encode(hash.0)))
++}
++
++fn sign_withdraw(
++    key: &Ed25519Key,
++    funded: &WalletFundResponseBody,
++    key_index: u16,
++) -> StatusResult<(JsonValue, String)> {
++    let tx = &funded.funded_tx;
++    let hash = tx.hash();
++    let sig = key.sign_payload(hash.as_signing_bytes());
++    let withdraw_proof = ChannelMultiSigProof::new(IndexedSignatures::from((
++        key_index,
++        sig,
++    )));
++    let mut proofs = OpProofs::empty();
++    for op in tx.op_refs() {
++        match op {
++            OpRef::ChannelWithdraw(_) => proofs
++                .try_push(OpProof::ChannelMultiSigProof(withdraw_proof.clone()))
++                .map_err(|e| status_err(OperationStatusCode::RuntimeError, format!("{e}")))?,
++            OpRef::Transfer(_) => {
++                let proof = funded.transfer_proof.clone().ok_or_else(|| {
++                    status_err(
++                        OperationStatusCode::RuntimeError,
++                        "Funded transaction is missing the fee-transfer proof.",
++                    )
++                })?;
++                proofs
++                    .try_push(proof)
++                    .map_err(|e| status_err(OperationStatusCode::RuntimeError, format!("{e}")))?;
++            }
++            other => {
++                return Err(status_err(
++                    OperationStatusCode::ValidationError,
++                    format!("Unexpected op in funded withdraw tx: {other:?}"),
++                ));
++            }
++        }
++    }
++    let signed: SignedOps<Unverified, StandardMode> = SignedOps::from_parts(tx.clone(), proofs)
++        .map_err(|e| status_err(OperationStatusCode::RuntimeError, format!("unprovable: {e}")))?;
++    let json = serde_json::to_value(&signed).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Failed to serialize signed tx: {e}"),
++        )
++    })?;
++    Ok((json, hex::encode(hash.0)))
++}
++
++fn parse_request_json<'a, T: Deserialize<'a>>(request_json: &'a str) -> StatusResult<T> {
++    serde_json::from_str(request_json).map_err(|e| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("Failed to parse request JSON: {e}"),
++        )
++    })
++}
++
++pub(crate) fn channel_key_ident_json(key_path: &str) -> StatusResult<JsonValue> {
++    let key = load_channel_key(Some(key_path), None)?;
++    Ok(ident_json(&key, None))
++}
++
++pub(crate) fn channel_keygen_json(key_path: &str) -> StatusResult<JsonValue> {
++    let path = Path::new(key_path);
++    if path.as_os_str().is_empty() {
++        return Err(status_err(
++            OperationStatusCode::ValidationError,
++            "key_path must not be empty.",
++        ));
++    }
++    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
++        fs::create_dir_all(parent).map_err(|e| {
++            status_err(
++                OperationStatusCode::RuntimeError,
++                format!("Cannot create key directory: {e}"),
++            )
++        })?;
++    }
++    let mut seed = [0u8; 32];
++    getrandom::getrandom(&mut seed).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("No OS randomness: {e}"),
++        )
++    })?;
++    let key = Ed25519Key::from_bytes(&seed);
++    let ident = ident_json(&key, None);
++    let body = json!({
++        "ed25519_seed": hex::encode(seed),
++        "public": ident.get("signer").cloned().unwrap_or(JsonValue::Null),
++    });
++    let mut file = fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(path)
++        .map_err(|e| {
++            status_err(
++                OperationStatusCode::ValidationError,
++                format!("Key file exists or cannot be created: {e}"),
++            )
++        })?;
++    file.write_all(body.to_string().as_bytes()).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Cannot write key file: {e}"),
++        )
++    })?;
++    // The seed stays only in the file. The JSON result is public identifiers.
++    Ok(ident)
++}
++
++pub(crate) fn channel_inscribe_json(
++    node: Option<&LogosBlockchainNode>,
++    request_json: &str,
++) -> StatusResult<JsonValue> {
++    let req: InscribeRequest = parse_request_json(request_json)?;
++    let key = load_channel_key(
++        req.channel_key_path.as_deref(),
++        req.channel_key_seed_hex.as_deref(),
++    )?;
++    let payload = read_payload(&req)?;
++    if payload.is_empty() {
++        return Err(status_err(
++            OperationStatusCode::ValidationError,
++            "An empty inscription is not allowed.",
++        ));
++    }
++    if payload.len() > MAX_INSCRIPTION_BYTES {
++        return Err(status_err(
++            OperationStatusCode::ValidationError,
++            format!(
++                "Payload is too large ({} bytes; maximum is {MAX_INSCRIPTION_BYTES}).",
++                payload.len()
++            ),
++        ));
++    }
++    let pk = key.public_key();
++    let derived = lxm1_channel_id(pk.as_bytes());
++    let channel_id_bytes = if let Some(cid) = req.channel_id.as_deref().filter(|s| !s.trim().is_empty()) {
++        parse_hex32(cid, "channel_id")?
++    } else {
++        derived
++    };
++    let channel_id = ChannelId::from(channel_id_bytes);
++    let priority = req.priority_fee_percent.unwrap_or(DEFAULT_PRIORITY_FEE_PERCENT);
++    let (ep, sp, tip_hex) = resolve_prices(
++        node,
++        req.execution_base_gas_price,
++        req.storage_gas_price,
++    )?;
++    let estimated_fee = estimate_inscribe_fee(payload.len() as u64, ep, sp, priority);
++    let parent = channel_tip_parent(node, channel_id, req.parent_msg_id.as_deref())?;
++    let inscription = payload
++        .clone()
++        .try_into()
++        .map_err(|e| status_err(OperationStatusCode::ValidationError, format!("{e}")))?;
++    let op = InscriptionOp {
++        channel_id,
++        inscription,
++        parent,
++        signer: pk.into_unverified(),
++    };
++    let msg_id = format!("{}", op.id());
++    let mut out = json!({
++        "dry_run": req.dry_run,
++        "channel_id": hex::encode(channel_id_bytes),
++        "msg_id": msg_id,
++        "signer": hex::encode(pk.as_bytes()),
++        "payload_bytes": payload.len(),
++        "estimated_fee": estimated_fee.to_string(),
++        "execution_base_gas_price": ep,
++        "storage_gas_price": sp,
++        "priority_fee_percent": priority,
++        "submitted": false,
++    });
++    if let Some(tip) = tip_hex {
++        out["tip"] = json!(tip);
++    }
++    if req.dry_run {
++        return Ok(out);
++    }
++    let node = node.ok_or_else(|| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            "The node is not running.",
++        )
++    })?;
++    let funding = req.funding_public_key.as_deref().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            "funding_public_key is required to fund and submit.",
++        )
++    })?;
++    let funding_key = parse_zk_key(funding, "funding_public_key")?;
++    let change_key = if let Some(c) = req.change_public_key.as_deref().filter(|s| !s.trim().is_empty()) {
++        parse_zk_key(c, "change_public_key")?
++    } else {
++        funding_key
++    };
++    let max_fee = req.max_tx_fee.unwrap_or(estimated_fee);
++    if max_fee < estimated_fee {
++        return Err(status_err(
++            OperationStatusCode::ValidationError,
++            format!("max_tx_fee ({max_fee}) is below the estimated fee ({estimated_fee})."),
++        ));
++    }
++    let body = WalletFundRequestBody {
++        tip: None,
++        tx_builder: MantleTxBuilder::new()
++            .extend_ops(vec![Op::ChannelInscribe(op)])
++            .map_err(|e| status_err(OperationStatusCode::ValidationError, format!("{e}")))?,
++        change_public_key: change_key,
++        funding_public_keys: vec![funding_key],
++        max_tx_fee: serde_json::from_value(json!(max_fee)).map_err(|e| {
++            status_err(OperationStatusCode::ValidationError, format!("Invalid max_tx_fee: {e}"))
++        })?,
++        priority_fee_percent: priority,
++    };
++    let funded = wallet_fund_tx_sync(node, body)?;
++    let (signed, _hash_disp, tx_hash) = sign_inscribe(&key, &funded)?;
++    let submitted_hash = submit_signed_json(node, &signed)?;
++    out["submitted"] = json!(true);
++    out["tx_hash"] = json!(if submitted_hash.is_empty() { tx_hash } else { submitted_hash });
++    Ok(out)
++}
++
++pub(crate) fn channel_withdraw_json(
++    node: Option<&LogosBlockchainNode>,
++    request_json: &str,
++) -> StatusResult<JsonValue> {
++    let req: WithdrawRequest = parse_request_json(request_json)?;
++    let key = load_channel_key(
++        req.channel_key_path.as_deref(),
++        req.channel_key_seed_hex.as_deref(),
++    )?;
++    if req.input_note_ids.is_empty() {
++        return Err(status_err(
++            OperationStatusCode::ValidationError,
++            "At least one input note id is required.",
++        ));
++    }
++    let pk = key.public_key();
++    let derived = lxm1_channel_id(pk.as_bytes());
++    let channel_id_bytes = if let Some(cid) = req.channel_id.as_deref().filter(|s| !s.trim().is_empty()) {
++        parse_hex32(cid, "channel_id")?
++    } else {
++        derived
++    };
++    let mut note_ids = Vec::new();
++    for hex_s in &req.input_note_ids {
++        let bytes = parse_hex32(hex_s, "input note id")?;
++        let fr = fr_from_bytes(&bytes).map_err(|e| {
++            status_err(OperationStatusCode::ValidationError, format!("Invalid input note id: {e}"))
++        })?;
++        note_ids.push(CoreNoteId(fr));
++    }
++    let inputs = Inputs::try_new(note_ids).map_err(|e| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("Invalid input notes: {e}"),
++        )
++    })?;
++    let priority = req.priority_fee_percent.unwrap_or(DEFAULT_PRIORITY_FEE_PERCENT);
++    let (ep, sp, tip_hex) = resolve_prices(
++        node,
++        req.execution_base_gas_price,
++        req.storage_gas_price,
++    )?;
++    let estimated_fee = estimate_withdraw_fee(req.input_note_ids.len() as u64, ep, sp, priority);
++    let mut out = json!({
++        "dry_run": req.dry_run,
++        "channel_id": hex::encode(channel_id_bytes),
++        "signer": hex::encode(pk.as_bytes()),
++        "note_count": req.input_note_ids.len(),
++        "estimated_fee": estimated_fee.to_string(),
++        "execution_base_gas_price": ep,
++        "storage_gas_price": sp,
++        "priority_fee_percent": priority,
++        "submitted": false,
++    });
++    if let Some(tip) = tip_hex {
++        out["tip"] = json!(tip);
++    }
++    if req.dry_run {
++        return Ok(out);
++    }
++    let node = node.ok_or_else(|| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            "The node is not running.",
++        )
++    })?;
++    let funding = req.funding_public_key.as_deref().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            "funding_public_key is required to fund and submit.",
++        )
++    })?;
++    let funding_key = parse_zk_key(funding, "funding_public_key")?;
++    let change_key = if let Some(c) = req.change_public_key.as_deref().filter(|s| !s.trim().is_empty()) {
++        parse_zk_key(c, "change_public_key")?
++    } else {
++        funding_key
++    };
++    let max_fee = req.max_tx_fee.unwrap_or(estimated_fee);
++    let withdraw = ChannelWithdrawOp {
++        channel_id: ChannelId::from(channel_id_bytes),
++        inputs,
++    };
++    let body = WalletFundRequestBody {
++        tip: None,
++        tx_builder: MantleTxBuilder::new()
++            .extend_ops(vec![Op::ChannelWithdraw(withdraw)])
++            .map_err(|e| status_err(OperationStatusCode::ValidationError, format!("{e}")))?,
++        change_public_key: change_key,
++        funding_public_keys: vec![funding_key],
++        max_tx_fee: serde_json::from_value(json!(max_fee)).map_err(|e| {
++            status_err(OperationStatusCode::ValidationError, format!("Invalid max_tx_fee: {e}"))
++        })?,
++        priority_fee_percent: priority,
++    };
++    let funded = wallet_fund_tx_sync(node, body)?;
++    let index = req.accredited_key_index.unwrap_or(0);
++    let (signed, tx_hash) = sign_withdraw(&key, &funded, index)?;
++    let submitted_hash = submit_signed_json(node, &signed)?;
++    out["submitted"] = json!(true);
++    out["tx_hash"] = json!(if submitted_hash.is_empty() { tx_hash } else { submitted_hash });
++    Ok(out)
++}
++
++fn ffi_from_json(result: StatusResult<JsonValue>) -> FfiJsonResult {
++    match result {
++        Ok(value) => match json_cstring(&value) {
++            Ok(c) => FfiJsonResult::ok(c.into_raw()),
++            Err(err) => FfiJsonResult::err(err),
++        },
++        Err(err) => FfiJsonResult::err(err),
++    }
++}
++
++fn req_str(ptr: *const c_char) -> Result<&'static str, OperationStatus> {
++    unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|e| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("Request is not valid UTF-8: {e}"),
++        )
++    })
++}
++
++/// Get current ledger gas prices as JSON (`tip`, `execution_base_gas_price`, `storage_gas_price`).
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn get_gas_prices(node: *const LogosBlockchainNode) -> FfiJsonResult {
++    return_error_if_null_pointer!(node);
++    let node = unsafe { &*node };
++    let prices = unwrap_or_return_error!(get_gas_prices_sync(node));
++    let json = unwrap_or_return_error!(serde_json::to_value(&prices).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Failed to serialize gas prices: {e}"),
++        )
++    }));
++    ffi_from_json(Ok(json))
++}
++
++/// Public identifiers for a channel key file (never returns the seed).
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn channel_key_ident(key_path: *const c_char) -> FfiJsonResult {
++    return_error_if_null_pointer!(key_path);
++    let path = unwrap_or_return_error!(req_str(key_path));
++    ffi_from_json(channel_key_ident_json(path))
++}
++
++/// Create a new Ed25519 channel key file (refuses to overwrite). Returns public id + LXM1 channel id.
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn channel_keygen(key_path: *const c_char) -> FfiJsonResult {
++    return_error_if_null_pointer!(key_path);
++    let path = unwrap_or_return_error!(req_str(key_path));
++    ffi_from_json(channel_keygen_json(path))
++}
++
++/// Build, optionally fund and submit a ChannelInscribe transaction.
++///
++/// The request is JSON (see `InscribeRequest`). `dry_run: true` returns the
++/// fee estimate (including the default 12% priority) and never submits.
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn channel_inscribe(
++    node: *const LogosBlockchainNode,
++    request_json: *const c_char,
++) -> FfiJsonResult {
++    return_error_if_null_pointer!(request_json);
++    let request = unwrap_or_return_error!(req_str(request_json));
++    let node = if node.is_null() {
++        None
++    } else {
++        Some(unsafe { &*node })
++    };
++    ffi_from_json(channel_inscribe_json(node, request))
++}
++
++/// Build, optionally fund and submit a ChannelWithdraw transaction.
++///
++/// `dry_run: true` returns the fee estimate and never submits.
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn channel_withdraw(
++    node: *const LogosBlockchainNode,
++    request_json: *const c_char,
++) -> FfiJsonResult {
++    return_error_if_null_pointer!(request_json);
++    let request = unwrap_or_return_error!(req_str(request_json));
++    let node = if node.is_null() {
++        None
++    } else {
++        Some(unsafe { &*node })
++    };
++    ffi_from_json(channel_withdraw_json(node, request))
++}
++
++// silence unused import of free_cstring in this module if cbindgen docs mention it
++#[allow(dead_code)]
++fn _keep_free_cstring(p: *mut c_char) {
++    let _ = p;
++    let _ = free_cstring;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn lxm1_channel_id_is_sha256_of_prefix_and_key() {
++        let pk = [0x11u8; 32];
++        let got = lxm1_channel_id(&pk);
++        let expect: [u8; 32] = Sha256::new().chain_update(b"LXM1").chain_update(pk).finalize().into();
++        assert_eq!(got, expect);
++        assert_ne!(got, [0u8; 32]);
++    }
++
++    #[test]
++    fn inscribe_fee_matches_logosminer_for_live_prices() {
++        // ep=1, sp=7, 20-byte text, +12% — same numbers as the 2026-11-14 parity check
++        assert_eq!(estimate_inscribe_fee(20, 1, 7, 12), 3774);
++        assert_eq!(estimate_inscribe_fee(1024, 1, 7, 12), 11_645);
++        assert_eq!(estimate_inscribe_fee(102_400, 1, 7, 12), 806_433);
++    }
++
++    #[test]
++    fn dry_run_inscribe_does_not_need_a_node_when_prices_are_given() {
++        let mut seed = [7u8; 32];
++        seed[0] = 3;
++        let key = Ed25519Key::from_bytes(&seed);
++        let pk = hex::encode(key.public_key().as_bytes());
++        let req = json!({
++            "channel_key_seed_hex": hex::encode(seed),
++            "payload_hex": hex::encode(b"hello logos"),
++            "dry_run": true,
++            "execution_base_gas_price": 1,
++            "storage_gas_price": 7,
++        })
++        .to_string();
++        let out = channel_inscribe_json(None, &req).expect("dry run");
++        assert_eq!(out["dry_run"], true);
++        assert_eq!(out["submitted"], false);
++        assert!(out.get("tx_hash").is_none() || out["tx_hash"].is_null());
++        assert_eq!(out["payload_bytes"], b"hello logos".len());
++        assert_eq!(
++            out["estimated_fee"].as_str().unwrap(),
++            estimate_inscribe_fee(b"hello logos".len() as u64, 1, 7, 12).to_string()
++        );
++        assert_eq!(out["signer"], pk);
++        assert_eq!(out["channel_id"], hex::encode(lxm1_channel_id(key.public_key().as_bytes())));
++        assert_eq!(out["priority_fee_percent"], 12);
++    }
++
++    #[test]
++    fn dry_run_rejects_empty_and_oversized_payloads() {
++        let seed = [9u8; 32];
++        let empty = json!({
++            "channel_key_seed_hex": hex::encode(seed),
++            "payload_hex": "",
++            "dry_run": true,
++            "execution_base_gas_price": 1,
++            "storage_gas_price": 7,
++        })
++        .to_string();
++        assert!(channel_inscribe_json(None, &empty).is_err());
++
++        let too_big = vec![0u8; MAX_INSCRIPTION_BYTES + 1];
++        let over = json!({
++            "channel_key_seed_hex": hex::encode(seed),
++            "payload_hex": hex::encode(too_big),
++            "dry_run": true,
++            "execution_base_gas_price": 1,
++            "storage_gas_price": 7,
++        })
++        .to_string();
++        assert!(channel_inscribe_json(None, &over).is_err());
++    }
++
++    #[test]
++    fn dry_run_withdraw_estimates_without_a_node() {
++        let seed = [5u8; 32];
++        let mut note_bytes = [0u8; 32]; note_bytes[0] = 1; let note = hex::encode(note_bytes);
++        let req = json!({
++            "channel_key_seed_hex": hex::encode(seed),
++            "input_note_ids": [note],
++            "dry_run": true,
++            "execution_base_gas_price": 1,
++            "storage_gas_price": 7,
++        })
++        .to_string();
++        let out = channel_withdraw_json(None, &req).expect("dry run");
++        assert_eq!(out["submitted"], false);
++        assert_eq!(out["note_count"], 1);
++        assert_eq!(
++            out["estimated_fee"].as_str().unwrap(),
++            estimate_withdraw_fee(1, 1, 7, 12).to_string()
++        );
++    }
++
++    #[test]
++    fn keygen_and_ident_roundtrip_never_return_the_seed() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("inscribe_key.json");
++        let path_s = path.to_str().unwrap();
++        let ident = channel_keygen_json(path_s).expect("keygen");
++        assert!(ident.get("ed25519_seed").is_none());
++        assert_eq!(ident["signer"].as_str().unwrap().len(), 64);
++        assert_eq!(ident["channel_id"].as_str().unwrap().len(), 64);
++        let again = channel_key_ident_json(path_s).expect("ident");
++        assert_eq!(again, ident);
++        assert!(channel_keygen_json(path_s).is_err(), "must refuse overwrite");
++        let on_disk: JsonValue = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
++        assert!(on_disk.get("ed25519_seed").is_some());
++    }
++
++    #[test]
++    fn inscription_op_execution_gas_is_56() {
++        let key = Ed25519Key::from_bytes(&[4u8; 32]);
++        let gas = inscription_execution_gas(b"hi", key.public_key(), 1, 7).unwrap();
++        assert_eq!(gas, 56);
++    }
++}
+diff --git a/c-bindings/src/api/mod.rs b/c-bindings/src/api/mod.rs
+index 785c2d9..e76250f 100644
+--- a/c-bindings/src/api/mod.rs
++++ b/c-bindings/src/api/mod.rs
+@@ -1,7 +1,9 @@
+ pub mod blend;
+ pub mod chain;
+ pub mod channel;
++pub mod channel_ops;
+ mod common;
++pub mod sdp_ops;
+ pub mod config;
+ pub mod cryptarchia;
+ pub mod deployment;
+diff --git a/c-bindings/src/api/sdp_ops.rs b/c-bindings/src/api/sdp_ops.rs
+new file mode 100644
+index 0000000..dd67142
+--- /dev/null
++++ b/c-bindings/src/api/sdp_ops.rs
+@@ -0,0 +1,433 @@
++//! SDP declaration / activity / withdrawal FFI, plus status reads.
++//!
++//! Write methods accept the same JSON bodies as the node's HTTP API. A
++//! `dry_run` request (or a `{ "dry_run": true, "body": ... }` envelope)
++//! validates the payload and does not submit a transaction.
++
++use std::ffi::{CStr, CString, c_char};
++
++use lb_api_service::http::{mantle as mantle_http, sdp as sdp_http};
++use lb_c_macros::panic_to_error;
++use lb_core::sdp::{ActivityMetadata, DeclarationId, DeclarationMessage, ServiceType};
++use lb_node::{
++    RuntimeServiceId,
++    generic_services::{
++        CryptarchiaService, SdpMempoolAdapter, SdpRecoveryBackend, SdpWalletAdapter,
++    },
++};
++use serde_json::{Value as JsonValue, json};
++
++use crate::{
++    LogosBlockchainNode,
++    api::channel_ops::FfiJsonResult,
++    errors::{OperationStatus, OperationStatusCode},
++    result::StatusResult,
++    return_error_if_null_pointer, unwrap_or_return_error,
++};
++
++
++fn status_err(code: OperationStatusCode, msg: impl Into<String>) -> OperationStatus {
++    OperationStatus::error(code, msg.into())
++}
++
++fn req_str(ptr: *const c_char) -> Result<&'static str, OperationStatus> {
++    unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|e| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("Request is not valid UTF-8: {e}"),
++        )
++    })
++}
++
++fn json_cstring(value: &JsonValue) -> StatusResult<CString> {
++    let s = serde_json::to_string(value).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Failed to serialize JSON: {e}"),
++        )
++    })?;
++    CString::new(s).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Failed to create CString: {e}"),
++        )
++    })
++}
++
++fn ffi_from_json(result: StatusResult<JsonValue>) -> FfiJsonResult {
++    match result {
++        Ok(value) => match json_cstring(&value) {
++            Ok(c) => FfiJsonResult::ok(c.into_raw()),
++            Err(err) => FfiJsonResult::err(err),
++        },
++        Err(err) => FfiJsonResult::err(err),
++    }
++}
++
++/// Split an optional `{ "dry_run": true, "body": ... }` envelope from a raw body.
++fn split_dry_run(request_json: &str) -> StatusResult<(bool, JsonValue)> {
++    let value: JsonValue = serde_json::from_str(request_json).map_err(|e| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("Failed to parse request JSON: {e}"),
++        )
++    })?;
++    if let Some(obj) = value.as_object()
++        && (obj.contains_key("dry_run") || obj.contains_key("body"))
++        && (obj.get("dry_run").is_some() || obj.get("body").is_some())
++        && (obj.get("dry_run").and_then(JsonValue::as_bool) == Some(true)
++            || obj.get("body").is_some())
++    {
++        let dry = obj.get("dry_run").and_then(JsonValue::as_bool).unwrap_or(false);
++        let body = obj.get("body").cloned().unwrap_or_else(|| {
++            let mut rest = value.clone();
++            if let Some(map) = rest.as_object_mut() {
++                map.remove("dry_run");
++            }
++            rest
++        });
++        return Ok((dry, body));
++    }
++    Ok((false, value))
++}
++
++fn post_or_preview<T, F>(request_json: &str, parse_err: &str, submit: F) -> StatusResult<JsonValue>
++where
++    T: serde::de::DeserializeOwned,
++    F: FnOnce(T) -> StatusResult<JsonValue>,
++{
++    let (dry, body) = split_dry_run(request_json)?;
++    let parsed: T = serde_json::from_value(body.clone()).map_err(|e| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("{parse_err}: {e}"),
++        )
++    })?;
++    if dry {
++        return Ok(json!({
++            "dry_run": true,
++            "valid": true,
++            "submitted": false,
++        }));
++    }
++    submit(parsed)
++}
++
++fn parse_declaration_id(s: &str) -> StatusResult<DeclarationId> {
++    let trimmed = s.trim().trim_start_matches("0x").trim_start_matches("0X");
++    // Allow a raw 64-hex string or a JSON string/object the core type accepts.
++    if let Ok(id) = serde_json::from_str::<DeclarationId>(&format!("\"{trimmed}\"")) {
++        return Ok(id);
++    }
++    if let Ok(id) = serde_json::from_str::<DeclarationId>(s) {
++        return Ok(id);
++    }
++    let bytes = hex::decode(trimmed).map_err(|e| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            format!("Invalid declaration id: {e}"),
++        )
++    })?;
++    let array: [u8; 32] = bytes.try_into().map_err(|_| {
++        status_err(
++            OperationStatusCode::ValidationError,
++            "Invalid declaration id (64 hex characters required).",
++        )
++    })?;
++    Ok(DeclarationId(array))
++}
++
++fn with_node_sdp_post<T, Fut, F>(
++    node: &LogosBlockchainNode,
++    parsed: T,
++    run: F,
++) -> StatusResult<JsonValue>
++where
++    F: FnOnce(
++        overwatch::overwatch::OverwatchHandle<RuntimeServiceId>,
++        T,
++    ) -> Fut,
++    Fut: Future<
++        Output = Result<lb_sdp_service::SdpSubmission, overwatch::DynError>,
++    >,
++{
++    let runtime_handle = node.get_runtime_handle()?;
++    let handle = node.get_overwatch_handle().clone();
++    let submission = runtime_handle.block_on(run(handle, parsed)).map_err(|e| {
++        status_err(
++            OperationStatusCode::ServiceError,
++            format!("SDP submission failed: {e}"),
++        )
++    })?;
++    serde_json::to_value(&submission)
++        .map(|v| {
++            json!({
++                "dry_run": false,
++                "submitted": true,
++                "result": v,
++            })
++        })
++        .map_err(|e| {
++            status_err(
++                OperationStatusCode::RuntimeError,
++                format!("Failed to serialize SDP result: {e}"),
++            )
++        })
++}
++
++pub(crate) fn sdp_get_declarations_json(node: &LogosBlockchainNode) -> StatusResult<JsonValue> {
++    let runtime_handle = node.get_runtime_handle()?;
++    let handle = node.get_overwatch_handle();
++    let decls = runtime_handle
++        .block_on(mantle_http::get_sdp_declarations::<RuntimeServiceId>(handle))
++        .map_err(|e| {
++            status_err(
++                OperationStatusCode::ServiceError,
++                format!("Failed to get SDP declarations: {e}"),
++            )
++        })?;
++    serde_json::to_value(&decls).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Failed to serialize SDP declarations: {e}"),
++        )
++    })
++}
++
++pub(crate) fn sdp_get_snapshot_json(node: &LogosBlockchainNode) -> StatusResult<JsonValue> {
++    let runtime_handle = node.get_runtime_handle()?;
++    let handle = node.get_overwatch_handle();
++    let snap = runtime_handle
++        .block_on(mantle_http::get_sdp_snapshot::<RuntimeServiceId>(handle))
++        .map_err(|e| {
++            status_err(
++                OperationStatusCode::ServiceError,
++                format!("Failed to get SDP snapshot: {e}"),
++            )
++        })?;
++    serde_json::to_value(&snap).map_err(|e| {
++        status_err(
++            OperationStatusCode::RuntimeError,
++            format!("Failed to serialize SDP snapshot: {e}"),
++        )
++    })
++}
++
++pub(crate) fn sdp_get_finalized_declarations_json(
++    node: &LogosBlockchainNode,
++    service_type_json: Option<&str>,
++) -> StatusResult<JsonValue> {
++    let runtime_handle = node.get_runtime_handle()?;
++    let handle = node.get_overwatch_handle();
++    if let Some(raw) = service_type_json.map(str::trim).filter(|s| !s.is_empty()) {
++        let service_type: ServiceType = serde_json::from_str(&format!("\"{raw}\""))
++            .or_else(|_| serde_json::from_str(raw))
++            .map_err(|e| {
++                status_err(
++                    OperationStatusCode::ValidationError,
++                    format!("Invalid service type: {e}"),
++                )
++            })?;
++        let decls = runtime_handle
++            .block_on(mantle_http::get_finalized_sdp_declarations::<RuntimeServiceId>(
++                handle,
++                service_type,
++            ))
++            .map_err(|e| {
++                status_err(
++                    OperationStatusCode::ServiceError,
++                    format!("Failed to get finalized SDP declarations: {e}"),
++                )
++            })?;
++        serde_json::to_value(&decls).map_err(|e| {
++            status_err(
++                OperationStatusCode::RuntimeError,
++                format!("Failed to serialize finalized SDP declarations: {e}"),
++            )
++        })
++    } else {
++        // No filter: still a useful status read of current (non-finalized) set.
++        sdp_get_declarations_json(node)
++    }
++}
++
++pub(crate) fn sdp_post_declaration_json(
++    node: Option<&LogosBlockchainNode>,
++    request_json: &str,
++) -> StatusResult<JsonValue> {
++    post_or_preview::<DeclarationMessage, _>(request_json, "Invalid SDP declaration", |parsed| {
++        let node = node.ok_or_else(|| {
++            status_err(OperationStatusCode::ValidationError, "The node is not running.")
++        })?;
++        with_node_sdp_post(node, parsed, |handle, declaration| {
++            sdp_http::post_declaration_handler::<
++                SdpMempoolAdapter<RuntimeServiceId>,
++                SdpWalletAdapter<RuntimeServiceId>,
++                CryptarchiaService<RuntimeServiceId>,
++                SdpRecoveryBackend<RuntimeServiceId>,
++                RuntimeServiceId,
++            >(handle, declaration)
++        })
++    })
++}
++
++pub(crate) fn sdp_post_activity_json(
++    node: Option<&LogosBlockchainNode>,
++    request_json: &str,
++) -> StatusResult<JsonValue> {
++    post_or_preview::<ActivityMetadata, _>(request_json, "Invalid SDP activity metadata", |parsed| {
++        let node = node.ok_or_else(|| {
++            status_err(OperationStatusCode::ValidationError, "The node is not running.")
++        })?;
++        with_node_sdp_post(node, parsed, |handle, metadata| {
++            sdp_http::post_activity_handler::<
++                SdpMempoolAdapter<RuntimeServiceId>,
++                SdpWalletAdapter<RuntimeServiceId>,
++                CryptarchiaService<RuntimeServiceId>,
++                SdpRecoveryBackend<RuntimeServiceId>,
++                RuntimeServiceId,
++            >(handle, metadata)
++        })
++    })
++}
++
++pub(crate) fn sdp_post_withdrawal_json(
++    node: Option<&LogosBlockchainNode>,
++    request_json: &str,
++) -> StatusResult<JsonValue> {
++    let (dry, body) = split_dry_run(request_json)?;
++    let id = if let Some(s) = body.as_str() {
++        parse_declaration_id(s)?
++    } else if let Some(s) = body.get("declaration_id").and_then(JsonValue::as_str) {
++        parse_declaration_id(s)?
++    } else {
++        serde_json::from_value::<DeclarationId>(body).map_err(|e| {
++            status_err(
++                OperationStatusCode::ValidationError,
++                format!("Invalid SDP declaration id: {e}"),
++            )
++        })?
++    };
++    if dry {
++        return Ok(json!({
++            "dry_run": true,
++            "valid": true,
++            "submitted": false,
++        }));
++    }
++    let node = node.ok_or_else(|| {
++        status_err(OperationStatusCode::ValidationError, "The node is not running.")
++    })?;
++    with_node_sdp_post(node, id, |handle, declaration_id| {
++        sdp_http::post_withdrawal_handler::<
++            SdpMempoolAdapter<RuntimeServiceId>,
++            SdpWalletAdapter<RuntimeServiceId>,
++            CryptarchiaService<RuntimeServiceId>,
++            SdpRecoveryBackend<RuntimeServiceId>,
++            RuntimeServiceId,
++        >(handle, declaration_id)
++    })
++}
++
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sdp_get_declarations(node: *const LogosBlockchainNode) -> FfiJsonResult {
++    return_error_if_null_pointer!(node);
++    let node = unsafe { &*node };
++    ffi_from_json(sdp_get_declarations_json(node))
++}
++
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sdp_get_snapshot(node: *const LogosBlockchainNode) -> FfiJsonResult {
++    return_error_if_null_pointer!(node);
++    let node = unsafe { &*node };
++    ffi_from_json(sdp_get_snapshot_json(node))
++}
++
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sdp_get_finalized_declarations(
++    node: *const LogosBlockchainNode,
++    service_type: *const c_char,
++) -> FfiJsonResult {
++    return_error_if_null_pointer!(node);
++    let node = unsafe { &*node };
++    let filter = if service_type.is_null() {
++        None
++    } else {
++        Some(unwrap_or_return_error!(req_str(service_type)))
++    };
++    ffi_from_json(sdp_get_finalized_declarations_json(node, filter))
++}
++
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sdp_post_declaration(
++    node: *const LogosBlockchainNode,
++    request_json: *const c_char,
++) -> FfiJsonResult {
++    return_error_if_null_pointer!(request_json);
++    let request = unwrap_or_return_error!(req_str(request_json));
++    let node = if node.is_null() {
++        None
++    } else {
++        Some(unsafe { &*node })
++    };
++    ffi_from_json(sdp_post_declaration_json(node, request))
++}
++
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sdp_post_activity(
++    node: *const LogosBlockchainNode,
++    request_json: *const c_char,
++) -> FfiJsonResult {
++    return_error_if_null_pointer!(request_json);
++    let request = unwrap_or_return_error!(req_str(request_json));
++    let node = if node.is_null() {
++        None
++    } else {
++        Some(unsafe { &*node })
++    };
++    ffi_from_json(sdp_post_activity_json(node, request))
++}
++
++#[panic_to_error]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn sdp_post_withdrawal(
++    node: *const LogosBlockchainNode,
++    request_json: *const c_char,
++) -> FfiJsonResult {
++    return_error_if_null_pointer!(request_json);
++    let request = unwrap_or_return_error!(req_str(request_json));
++    let node = if node.is_null() {
++        None
++    } else {
++        Some(unsafe { &*node })
++    };
++    ffi_from_json(sdp_post_withdrawal_json(node, request))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn dry_run_declaration_rejects_garbage_and_accepts_envelope() {
++        let bad = sdp_post_declaration_json(None, "{\"dry_run\":true,\"body\":{}}");
++        assert!(bad.is_err());
++        let raw_bad = sdp_post_declaration_json(None, "{");
++        assert!(raw_bad.is_err());
++    }
++
++    #[test]
++    fn dry_run_withdrawal_accepts_hex_id_without_a_node() {
++        let id = "00".repeat(32);
++        let out = sdp_post_withdrawal_json(None, &format!("{{\"dry_run\":true,\"declaration_id\":\"{id}\"}}"))
++            .expect("dry run");
++        assert_eq!(out["dry_run"], true);
++        assert_eq!(out["submitted"], false);
++        assert_eq!(out["valid"], true);
++    }
++}
+diff --git a/services/blend/src/core/mod.rs b/services/blend/src/core/mod.rs
+index 21d55c5..2d5992f 100644
+--- a/services/blend/src/core/mod.rs
++++ b/services/blend/src/core/mod.rs
+@@ -79,8 +79,8 @@ use overwatch::{
+ };
+ use rand::{RngCore, SeedableRng as _, seq::SliceRandom as _};
+ use rand_chacha::ChaCha20Rng;
+-use tokio::sync::oneshot;
+-use tracing::{debug, error, info};
++use tokio::{sync::oneshot, time::timeout};
++use tracing::{debug, error, info, warn};
+ 
+ use crate::{
+     core::{
+@@ -117,8 +117,9 @@ use crate::{
+     },
+     mode::{CoreMembership, ModeMembership},
+     pending::{
+-        EncapsulationResult, LocalEncapsulation, MessageKind, NextLocalMessage, PendingProposals,
+-        PendingTransactions, next_local_message, resolve_encapsulation,
++        EncapsulationResult, LocalEncapsulation, MessageKind, NextLocalMessage, PROPOSAL_MAX_AGE,
++        PendingProposals, PendingTransactions, TRANSACTION_MAX_AGE, next_local_message,
++        resolve_encapsulation,
+     },
+     settings::RuntimeComponents,
+ };
+@@ -1610,22 +1611,47 @@ where
+     NodeId: Eq + Hash + 'static,
+     ProofsGenerator: CoreLeaderAndPowProofsGenerator<CorePoQGenerator>,
+ {
+-    let (kind, encapsulated) = match next_local_message(pending_proposals, pending_transactions)? {
+-        NextLocalMessage::ProposalCopy(proposal) => (
+-            MessageKind::Proposal,
+-            cryptographic_processor
+-                .encapsulate_block_proposal_payload(proposal)
+-                .await,
+-        ),
+-        NextLocalMessage::Transaction(transaction) => (
+-            MessageKind::Transaction,
+-            cryptographic_processor
+-                .encapsulate_transaction_payload(transaction)
+-                .await,
+-        ),
+-    };
++    // A proposal never holds up the transactions behind it: see the edge
++    // service's `encapsulate_next_local_message` for the jam this prevents.
++    if pending_proposals.head_is_stale() {
++        warn!(target: LOG_TARGET, "Dropping a queued block proposal that waited more than {}s for leadership proofs.", PROPOSAL_MAX_AGE.as_secs());
++        return Some(EncapsulationResult::Discard(MessageKind::Proposal));
++    }
++    let transactions_waiting = pending_transactions.head().is_some();
++    let wait = pending_proposals.head_wait_budget(transactions_waiting);
++    if let Some(NextLocalMessage::ProposalCopy(proposal)) =
++        next_local_message(pending_proposals, pending_transactions)
++    {
++        match timeout(wait, cryptographic_processor.encapsulate_block_proposal_payload(proposal)).await {
++            Ok(encapsulated) => match resolve_encapsulation(encapsulated, MessageKind::Proposal) {
++                // No leadership proof this time: let the transactions go.
++                EncapsulationResult::Retry => {}
++                acted_on => return Some(acted_on),
++            },
++            // Nothing waits behind it and it has now waited as long as a
++            // proposal is worth anything.
++            Err(_elapsed) if !transactions_waiting => {
++                warn!(target: LOG_TARGET, "Dropping a queued block proposal that waited more than {}s for leadership proofs.", PROPOSAL_MAX_AGE.as_secs());
++                return Some(EncapsulationResult::Discard(MessageKind::Proposal));
++            }
++            // Its proofs are not there yet: the transactions behind it go
++            // meanwhile, and it is tried again first next turn.
++            Err(_elapsed) => {
++                debug!(target: LOG_TARGET, "Leadership proofs for a queued block proposal are not ready; sending a queued transaction meanwhile.");
++            }
++        }
++    }
++
++    if pending_transactions.head_is_stale() {
++        warn!(target: LOG_TARGET, "Dropping a queued transaction that waited more than {}s: a PoW claim this old can no longer settle.", TRANSACTION_MAX_AGE.as_secs());
++        return Some(EncapsulationResult::Discard(MessageKind::Transaction));
++    }
++    let transaction = pending_transactions.head()?;
++    let encapsulated = cryptographic_processor
++        .encapsulate_transaction_payload(transaction)
++        .await;
+ 
+-    match resolve_encapsulation(encapsulated, kind) {
++    match resolve_encapsulation(encapsulated, MessageKind::Transaction) {
+         // Not something the caller acts on, and handing it back would be worse
+         // than useless: the branch this feeds would then complete immediately
+         // every time round with nothing to do, which is a busy loop rather than
+diff --git a/services/blend/src/edge/current_epoch.rs b/services/blend/src/edge/current_epoch.rs
+index 0e165a3..d6da02f 100644
+--- a/services/blend/src/edge/current_epoch.rs
++++ b/services/blend/src/edge/current_epoch.rs
+@@ -12,7 +12,8 @@ use lb_blend::{
+ };
+ use lb_chain_service::Epoch;
+ use overwatch::overwatch::OverwatchHandle;
+-use tracing::debug;
++use tokio::time::timeout;
++use tracing::{debug, warn};
+ 
+ use crate::{
+     edge::{
+@@ -25,8 +26,8 @@ use crate::{
+     membership::chain::{BlendEpoch, BlendEpochState},
+     mode::{EdgeMembership, ModeMembership},
+     pending::{
+-        EncapsulationResult, MessageKind, NextLocalMessage, PendingProposals, PendingTransactions,
+-        next_local_message, resolve_encapsulation,
++        EncapsulationResult, MessageKind, NextLocalMessage, PROPOSAL_MAX_AGE, PendingProposals,
++        PendingTransactions, TRANSACTION_MAX_AGE, next_local_message, resolve_encapsulation,
+     },
+     settings::RuntimeComponents,
+ };
+@@ -262,23 +263,60 @@ where
+     /// every time that happened. The caller updates the queues once the race is
+     /// settled, which is also why only one copy of a proposal is wrapped per
+     /// call.
++    ///
++    /// A proposal never holds up the transactions behind it. Its leadership
++    /// proof can be pending for a long time (the Blend `PoL` scan has not
++    /// reached a winning slot yet) or not come at all this epoch
++    /// (`ProofNotAvailable`); before, either kept this future from ever
++    /// reaching the transaction queue, so every `PoW` claim behind the node's
++    /// own proposal waited with it and expired. Now the proposal keeps priority
++    /// only for [`crate::pending::PROPOSAL_PROOF_WAIT`] after it was queued
++    /// (see [`PendingProposals::head_wait_budget`]); after that it is still tried
++    /// first every turn, but only for proofs already there, and the head
++    /// transaction goes meanwhile. A proposal or transaction that has aged past
++    /// any use is dropped instead of being sent.
+     async fn encapsulate_next_local_message(
+         &mut self,
+         transactions: &PendingTransactions,
+     ) -> Option<EncapsulationResult> {
+-        let (kind, encapsulated) = match next_local_message(&self.awaiting.proposals, transactions)?
++        if self.awaiting.proposals.head_is_stale() {
++            warn!(target: LOG_TARGET, "Dropping a queued block proposal that waited more than {}s for leadership proofs.", PROPOSAL_MAX_AGE.as_secs());
++            return Some(EncapsulationResult::Discard(MessageKind::Proposal));
++        }
++        let transactions_waiting = transactions.head().is_some();
++        let wait = self.awaiting.proposals.head_wait_budget(transactions_waiting);
++        if let Some(NextLocalMessage::ProposalCopy(proposal)) =
++            next_local_message(&self.awaiting.proposals, transactions)
+         {
+-            NextLocalMessage::ProposalCopy(proposal) => (
+-                MessageKind::Proposal,
+-                self.handler.encapsulate_block_proposal(proposal).await,
+-            ),
+-            NextLocalMessage::Transaction(transaction) => (
+-                MessageKind::Transaction,
+-                self.handler.encapsulate_transaction(transaction).await,
+-            ),
+-        };
++            match timeout(wait, self.handler.encapsulate_block_proposal(proposal)).await {
++                Ok(encapsulated) => match resolve_encapsulation(encapsulated, MessageKind::Proposal) {
++                    // No leadership proof this time: let the transactions go.
++                    EncapsulationResult::Retry => {}
++                    acted_on => return Some(acted_on),
++                },
++                // Nothing waits behind it and it has now waited as long as a
++                // proposal is worth anything.
++                Err(_elapsed) if !transactions_waiting => {
++                    warn!(target: LOG_TARGET, "Dropping a queued block proposal that waited more than {}s for leadership proofs.", PROPOSAL_MAX_AGE.as_secs());
++                    return Some(EncapsulationResult::Discard(MessageKind::Proposal));
++                }
++                // Its proofs are not there yet: the transactions behind it go
++                // meanwhile, and it is tried again first next turn.
++                Err(_elapsed) => {
++                    debug!(target: LOG_TARGET, "Leadership proofs for a queued block proposal are not ready; sending a queued transaction meanwhile.");
++                }
++            }
++        }
+ 
+-        match resolve_encapsulation(encapsulated, kind) {
++        if transactions.head_is_stale() {
++            warn!(target: LOG_TARGET, "Dropping a queued transaction that waited more than {}s: a PoW claim this old can no longer settle.", TRANSACTION_MAX_AGE.as_secs());
++            return Some(EncapsulationResult::Discard(MessageKind::Transaction));
++        }
++        let transaction = transactions.head()?;
++        match resolve_encapsulation(
++            self.handler.encapsulate_transaction(transaction).await,
++            MessageKind::Transaction,
++        ) {
+             // Not something the caller acts on, and handing it back would be
+             // worse than useless: the branch this feeds would then complete
+             // immediately every time round with nothing to do, which is a busy
+diff --git a/services/blend/src/edge/tests/utils.rs b/services/blend/src/edge/tests/utils.rs
+index 3572b2d..a9fb9b0 100644
+--- a/services/blend/src/edge/tests/utils.rs
++++ b/services/blend/src/edge/tests/utils.rs
+@@ -89,6 +89,52 @@ impl LeaderAndPowProofsGenerator for MockLeaderProofsGenerator {
+     }
+ }
+ 
++/// A generator whose leadership proofs never arrive, while `PoW` proofs do: the
++/// state an edge node is in when its own block proposal waits on a winning slot
++/// the Blend scan has not reached (or never will this epoch). Reproduces the
++/// claim jam: a proposal stuck at the head of the local queue.
++pub struct StarvedLeaderProofsGenerator;
++
++#[async_trait]
++impl LeaderAndPowProofsGenerator for StarvedLeaderProofsGenerator {
++    fn new(
++        _settings: ProofsGeneratorSettings,
++        _winning_pol_info_stream: WinningPolInfoStream,
++    ) -> Self {
++        Self
++    }
++
++    async fn get_next_leader_proof(&mut self) -> Option<BlendLayerProof> {
++        futures::future::pending().await
++    }
++
++    async fn get_next_pow_proof(&mut self) -> Option<BlendLayerProof> {
++        Some(mock_blend_proof())
++    }
++}
++
++/// A generator whose leadership quota is used up for the epoch (`None`, i.e.
++/// `ProofNotAvailable`), while `PoW` proofs still come.
++pub struct ExhaustedLeaderProofsGenerator;
++
++#[async_trait]
++impl LeaderAndPowProofsGenerator for ExhaustedLeaderProofsGenerator {
++    fn new(
++        _settings: ProofsGeneratorSettings,
++        _winning_pol_info_stream: WinningPolInfoStream,
++    ) -> Self {
++        Self
++    }
++
++    async fn get_next_leader_proof(&mut self) -> Option<BlendLayerProof> {
++        None
++    }
++
++    async fn get_next_pow_proof(&mut self) -> Option<BlendLayerProof> {
++        Some(mock_blend_proof())
++    }
++}
++
+ /// What [`spawn_run`] hands back: the running service, the channels that drive
+ /// it, and both sides of its exit door.
+ pub struct RunningEdgeService {
+@@ -139,6 +185,26 @@ pub async fn spawn_run_with_pol<PolProvider>(
+ ) -> RunningEdgeService
+ where
+     PolProvider: PolInfoProvider<usize, Stream: Unpin + Send> + Send + 'static,
++{
++    spawn_run_with_generator::<PolProvider, MockLeaderProofsGenerator>(
++        local_node,
++        minimal_network_size,
++        initial_membership,
++        abstain_on_failure,
++    )
++    .await
++}
++
++/// [`spawn_run_with_pol`], with the proofs generator left to the caller too.
++pub async fn spawn_run_with_generator<PolProvider, Generator>(
++    local_node: NodeId,
++    minimal_network_size: u64,
++    initial_membership: Option<Membership<NodeId>>,
++    abstain_on_failure: bool,
++) -> RunningEdgeService
++where
++    PolProvider: PolInfoProvider<usize, Stream: Unpin + Send> + Send + 'static,
++    Generator: LeaderAndPowProofsGenerator + Send + 'static,
+ {
+     let (epoch_sender, epoch_receiver) = mpsc::channel(1);
+     let (msg_sender, msg_receiver) = mpsc::channel(1);
+@@ -165,7 +231,7 @@ where
+         Box::pin(run::<
+             TestBackend,
+             _,
+-            MockLeaderProofsGenerator,
++            Generator,
+             TestPayloadDispatcher,
+             PolProvider,
+             _,
+diff --git a/services/blend/src/pending.rs b/services/blend/src/pending.rs
+index 332f406..9acd026 100644
+--- a/services/blend/src/pending.rs
++++ b/services/blend/src/pending.rs
+@@ -1,15 +1,52 @@
+ //! Locally-originated messages waiting for the proofs that will back them.
+ 
+-use core::num::NonZeroU64;
++use core::{num::NonZeroU64, time::Duration};
+ use std::collections::VecDeque;
+ 
+ use lb_blend::message::{
+     Error as MessageError, encap::validated::EncapsulatedMessageWithVerifiedPublicHeader,
+ };
+ use lb_chain_service::Epoch;
++use tokio::time::Instant;
+ 
+ use crate::LOG_TARGET;
+ 
++/// How long a newly queued proposal keeps priority over the transactions
++/// queued behind it while it waits for its leadership proofs.
++///
++/// Counted from when the proposal was queued, not per attempt: the `select!`
++/// loop rebuilds the encapsulation future every time any other branch wins
++/// (a new claim, a status request, a failure-detector tick), so a per-attempt
++/// wait would restart again and again and the transactions would still never
++/// get their turn. Once this has passed, the proposal is still tried first on
++/// every turn, but only for proofs that are already there; when nothing else
++/// is waiting it is awaited until it goes stale.
++///
++/// Giving up a wait is cancel-safe: layer proofs already drawn stay on the
++/// cryptographic processor and leadership proofs keep being generated in the
++/// background, so the next attempt resumes where this one stopped.
++pub const PROPOSAL_PROOF_WAIT: Duration = Duration::from_secs(2);
++
++/// Age after which a queued block proposal is dropped unsent.
++///
++/// A proposal is built for one slot. On the testnet a slot lasts about one
++/// second, and a block that reaches peers this many slots late has long been
++/// built upon by others, so it can only waste the leadership quota a fresh
++/// proposal needs.
++pub const PROPOSAL_MAX_AGE: Duration = Duration::from_secs(60);
++
++/// Age after which a queued transaction is dropped unsent.
++///
++/// The only locally-originated transactions Blend carries are `PoW` reward
++/// claims (see `services/pow`). A claim is valid while
++/// `current_slot - anchor_block_slot <= slot_window` (100 slots, about 100 s on
++/// the testnet), and it is built at most a few slots after its anchor block, so
++/// one that has waited this long cannot settle any more. The `PoW` service
++/// re-builds claims that have not settled while their window is still open, so
++/// dropping a dead one loses nothing; sending it would only hold up the fresh
++/// claims queued behind it.
++pub const TRANSACTION_MAX_AGE: Duration = Duration::from_secs(90);
++
+ /// Turns one encapsulation attempt into what the event loop should do about it.
+ ///
+ /// The failure is resolved here rather than handed back because a
+@@ -108,7 +145,7 @@ pub fn next_local_message<'a>(
+ #[derive(Debug)]
+ pub struct PendingProposals {
+     epoch: Epoch,
+-    queued: VecDeque<(Vec<u8>, NonZeroU64)>,
++    queued: VecDeque<(Vec<u8>, NonZeroU64, Instant)>,
+ }
+ 
+ impl PendingProposals {
+@@ -122,12 +159,38 @@ impl PendingProposals {
+ 
+     /// Queues a proposal to be sent `copies` times.
+     pub fn queue(&mut self, proposal: Vec<u8>, copies: NonZeroU64) {
+-        self.queued.push_back((proposal, copies));
++        self.queued.push_back((proposal, copies, Instant::now()));
+     }
+ 
+     #[must_use]
+     pub fn head(&self) -> Option<&[u8]> {
+-        self.queued.front().map(|(proposal, _)| proposal.as_slice())
++        self.queued.front().map(|(proposal, _, _)| proposal.as_slice())
++    }
++
++    /// Whether the head has waited longer than [`PROPOSAL_MAX_AGE`].
++    #[must_use]
++    pub fn head_is_stale(&self) -> bool {
++        self.queued
++            .front()
++            .is_some_and(|(_, _, queued_at)| queued_at.elapsed() > PROPOSAL_MAX_AGE)
++    }
++
++    /// How long the head may still be awaited in this attempt: the rest of its
++    /// [`PROPOSAL_PROOF_WAIT`] priority if transactions are waiting behind it,
++    /// otherwise the rest of its [`PROPOSAL_MAX_AGE`]. Zero means "only if its
++    /// proofs are already there".
++    #[must_use]
++    pub fn head_wait_budget(&self, transactions_waiting: bool) -> Duration {
++        let age = self
++            .queued
++            .front()
++            .map_or(Duration::ZERO, |(_, _, queued_at)| queued_at.elapsed());
++        let limit = if transactions_waiting {
++            PROPOSAL_PROOF_WAIT
++        } else {
++            PROPOSAL_MAX_AGE
++        };
++        limit.saturating_sub(age)
+     }
+ 
+     /// Records that one copy of the head went out, dropping it once it owes no
+@@ -138,7 +201,7 @@ impl PendingProposals {
+     /// If none is queued, which would mean a copy was reported for a message
+     /// this queue never handed out.
+     pub fn mark_copy_as_sent(&mut self) {
+-        let Some((_, remaining_copies)) = self.queued.front_mut() else {
++        let Some((_, remaining_copies, _)) = self.queued.front_mut() else {
+             panic!("A proposal copy was reported sent, but none is queued");
+         };
+         match NonZeroU64::new(remaining_copies.get() - 1) {
+@@ -176,7 +239,7 @@ impl Drop for PendingProposals {
+ /// goes, and it is persisted so it survives a restart. So it is owned by
+ /// something that outlives epochs, not by one of them.
+ #[derive(Debug, Default)]
+-pub struct PendingTransactions(VecDeque<Vec<u8>>);
++pub struct PendingTransactions(VecDeque<(Vec<u8>, Instant)>);
+ 
+ impl PendingTransactions {
+     #[must_use]
+@@ -185,12 +248,20 @@ impl PendingTransactions {
+     }
+ 
+     pub fn queue(&mut self, transaction: Vec<u8>) {
+-        self.0.push_back(transaction);
++        self.0.push_back((transaction, Instant::now()));
+     }
+ 
+     #[must_use]
+     pub fn head(&self) -> Option<&[u8]> {
+-        self.0.front().map(Vec::as_slice)
++        self.0.front().map(|(transaction, _)| transaction.as_slice())
++    }
++
++    /// Whether the head has waited longer than [`TRANSACTION_MAX_AGE`].
++    #[must_use]
++    pub fn head_is_stale(&self) -> bool {
++        self.0
++            .front()
++            .is_some_and(|(_, queued_at)| queued_at.elapsed() > TRANSACTION_MAX_AGE)
+     }
+ 
+     /// Records that the head went out, handing it back so a caller that
+@@ -202,6 +273,7 @@ impl PendingTransactions {
+     pub fn mark_as_sent(&mut self) -> Vec<u8> {
+         self.0
+             .pop_front()
++            .map(|(transaction, _)| transaction)
+             .expect("A transaction was reported sent, but none is queued")
+     }
+ 
+@@ -209,12 +281,12 @@ impl PendingTransactions {
+     /// hands it back so the caller can drop it from the recovery state too. See
+     /// [`PendingProposals::discard_head`] for why the head cannot simply stay.
+     pub fn discard_head(&mut self) -> Option<Vec<u8>> {
+-        self.0.pop_front()
++        self.0.pop_front().map(|(transaction, _)| transaction)
+     }
+ 
+     /// Those still waiting, oldest first.
+     pub fn iter(&self) -> impl ExactSizeIterator<Item = &Vec<u8>> {
+-        self.0.iter()
++        self.0.iter().map(|(transaction, _)| transaction)
+     }
+ }
+ 
+@@ -272,6 +344,39 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test(start_paused = true)]
++    async fn a_proposal_goes_stale_after_its_max_age() {
++        let proposals = proposal(1);
++        assert!(!proposals.head_is_stale());
++        tokio::time::advance(PROPOSAL_MAX_AGE + Duration::from_secs(1)).await;
++        assert!(proposals.head_is_stale(), "a proposal this old is worthless");
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_proposal_keeps_priority_over_transactions_only_briefly() {
++        let proposals = proposal(1);
++        assert_eq!(proposals.head_wait_budget(true), PROPOSAL_PROOF_WAIT);
++        assert_eq!(proposals.head_wait_budget(false), PROPOSAL_MAX_AGE);
++        tokio::time::advance(PROPOSAL_PROOF_WAIT).await;
++        assert_eq!(
++            proposals.head_wait_budget(true),
++            Duration::ZERO,
++            "after its priority window, claims behind it must not wait on it"
++        );
++        assert_eq!(proposals.head_wait_budget(false), PROPOSAL_MAX_AGE - PROPOSAL_PROOF_WAIT);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_transaction_goes_stale_after_its_max_age_and_fresh_ones_do_not() {
++        let mut transactions = transaction();
++        tokio::time::advance(TRANSACTION_MAX_AGE + Duration::from_secs(1)).await;
++        transactions.queue(b"fresh".to_vec());
++        assert!(transactions.head_is_stale(), "the old claim's window has closed");
++        drop(transactions.discard_head());
++        assert!(!transactions.head_is_stale(), "the fresh claim behind it is kept");
++        assert_eq!(transactions.head(), Some(b"fresh".as_slice()));
++    }
++
+     #[test]
+     fn a_message_that_can_never_be_sent_does_not_block_the_rest() {
+         let mut proposals = proposal(3);
+diff --git a/services/chain/chain-network/src/lib.rs b/services/chain/chain-network/src/lib.rs
+index 28048d2..844bbc1 100644
+--- a/services/chain/chain-network/src/lib.rs
++++ b/services/chain/chain-network/src/lib.rs
+@@ -54,7 +54,7 @@ use tokio::{
+     sync::{broadcast, mpsc, oneshot},
+     task::JoinHandle,
+ };
+-use tracing::{Level, debug, error, info, instrument, span, trace};
++use tracing::{Level, debug, error, info, instrument, span, trace, warn};
+ use tracing_futures::Instrument as _;
+ 
+ pub use crate::{
+@@ -677,6 +677,7 @@ where
+             }
+         };
+ 
++        let proposal_parent = proposal.header().parent();
+         let reconstruct_started_at = Instant::now();
+         let block = match reconstruct_block_from_proposal(
+             header,
+@@ -704,6 +705,23 @@ where
+                 // *this* mempool, not that the block is invalid; the same block
+                 // may arrive in full through chain synchronisation and must
+                 // then be judged on its merits.
++                //
++                // Unofficial fix (v12): instead of only dropping the proposal,
++                // hand the block id to the orphan downloader so the full block
++                // (with its transactions) is fetched from peers and goes
++                // through normal validation. Without this, a node that lost
++                // most of its peers (and therefore most mempool gossip) could
++                // not reconstruct any proposal and stayed stuck until the tip
++                // poll happened to recover it.
++                if should_fetch_full_block(&e) {
++                    Self::enqueue_unreconstructable_block(
++                        block_id,
++                        proposal_parent,
++                        orphan_downloader,
++                        relays,
++                    )
++                    .await;
++                }
+                 return;
+             }
+         };
+@@ -711,6 +729,48 @@ where
+         Self::apply_reconstructed_block(block, orphan_downloader, relays).await;
+     }
+ 
++    /// Queue a block whose proposal could not be rebuilt from the local
++    /// mempool for a full download from peers (v12 sync fix).
++    async fn enqueue_unreconstructable_block(
++        block_id: HeaderId,
++        parent: HeaderId,
++        orphan_downloader: &mut OrphanBlocksDownloader<NetAdapter, RuntimeServiceId>,
++        relays: &ChainNetworkRelays<
++            Cryptarchia,
++            Mempool,
++            MempoolNetAdapter,
++            NetAdapter,
++            RuntimeServiceId,
++        >,
++    ) where
++        RuntimeServiceId: Send + Sync + 'static,
++    {
++        let info = match relays.cryptarchia().info().await {
++            Ok(info) => info.cryptarchia_info,
++            Err(e) => {
++                warn!(
++                    target: LOG_TARGET, %e, ?block_id,
++                    "sync-fix: cannot read local chain info; unreconstructable block not queued for download"
++                );
++                return;
++            }
++        };
++        match orphan_downloader.enqueue_orphan(block_id, Some(parent), info.tip, info.lib) {
++            Ok(()) => {
++                warn!(
++                    target: LOG_TARGET, ?block_id, ?parent, local_height = info.height,
++                    "sync-fix: proposal could not be rebuilt from mempool; queued full block download"
++                );
++            }
++            Err(e) => {
++                debug!(
++                    target: LOG_TARGET, %e, ?block_id,
++                    "sync-fix: unreconstructable block not queued"
++                );
++            }
++        }
++    }
++
+     #[expect(
+         clippy::cognitive_complexity,
+         reason = "Keep proposal error handling in one match."
+@@ -853,7 +913,11 @@ where
+                 metrics::tip_poll_enqueued_total();
+             }
+             Err(e) => {
+-                debug!(target: LOG_TARGET, %e, tip = ?chosen_tip, "tip poll: did not enqueue polled tip");
++                warn!(
++                    target: LOG_TARGET, %e, tip = ?chosen_tip, height = chosen_height,
++                    local_height = local.height,
++                    "sync-fix: tip poll did not enqueue polled tip"
++                );
+             }
+         }
+     }
+@@ -1147,6 +1211,18 @@ async fn reconcile_mempool<Mempool>(
+     }
+ }
+ 
++/// Whether a proposal reconstruction failure should trigger a download of the
++/// full block from peers (v12 sync fix). Both variants mean "this node's
++/// mempool cannot rebuild the block", not "the block is invalid".
++const fn should_fetch_full_block(err: &Error) -> bool {
++    matches!(
++        err,
++        Error::UnresolvedReference { .. }
++            | Error::CollidingReference { .. }
++            | Error::NoMatchingReconstruction
++    )
++}
++
+ /// Reconstruct a block from the verified header of a proposal by resolving
+ /// the proposal's reference prefixes against the local mempool.
+ ///
+@@ -1381,4 +1457,26 @@ mod tests {
+             assert!(!is_recoverable_apply_error(&Error::Cryptarchia(err)));
+         }
+     }
++
++    /// v12 sync fix: a proposal that cannot be rebuilt from the local mempool
++    /// is queued for a full block download, while real validity failures are
++    /// not.
++    #[test]
++    fn reconstruction_failures_trigger_full_block_download() {
++        let prefix = TxHash([7u8; 32]).prefix();
++        assert!(should_fetch_full_block(&Error::UnresolvedReference {
++            index: 0,
++            prefix
++        }));
++        assert!(should_fetch_full_block(&Error::CollidingReference {
++            index: 1,
++            prefix
++        }));
++        assert!(should_fetch_full_block(&Error::NoMatchingReconstruction));
++        assert!(!should_fetch_full_block(&Error::InvalidSignature));
++        assert!(!should_fetch_full_block(
++            &Error::InvalidBlock(String::new())
++        ));
++        assert!(!should_fetch_full_block(&Error::Mempool(String::new())));
++    }
+ }
+diff --git a/services/chain/chain-network/src/network/adapters/libp2p.rs b/services/chain/chain-network/src/network/adapters/libp2p.rs
+index 848ccac..349a2f6 100644
+--- a/services/chain/chain-network/src/network/adapters/libp2p.rs
++++ b/services/chain/chain-network/src/network/adapters/libp2p.rs
+@@ -463,14 +463,31 @@ where
+                 return Box::new(stream::empty::<TipResponse>());
+             }
+         };
+-        let connected_peers = connected_peers
++        // Prefer peers known to speak chainsync; v12 sync fix: when that
++        // set is thinner than requested (typical right after a mass peer
++        // loss, before reconnected peers are marked eligible), top the sample
++        // up from the other connected peers instead of polling only a few.
++        let mut sampled: Vec<PeerId> = connected_peers
+             .intersection(&chainsync_peers)
+             .copied()
+-            .collect::<HashSet<_>>();
+-
+-        let sampled: Vec<PeerId> = connected_peers
+-            .into_iter()
+             .choose_multiple(&mut thread_rng(), max_peers);
++        if sampled.len() < max_peers {
++            let eligible = sampled.len();
++            let extra: Vec<PeerId> = connected_peers
++                .difference(&chainsync_peers)
++                .copied()
++                .choose_multiple(&mut thread_rng(), max_peers - eligible);
++            if !extra.is_empty() {
++                tracing::warn!(
++                    target: LOG_TARGET,
++                    eligible,
++                    extra = extra.len(),
++                    connected = connected_peers.len(),
++                    "sync-fix: tip poll topping up sample with non-eligible connected peers"
++                );
++                sampled.extend(extra);
++            }
++        }
+ 
+         if sampled.is_empty() {
+             tracing::debug!(target: LOG_TARGET, "tip poll: no connected peers to sample");
+diff --git a/services/chain/chain-network/src/sync/orphan_handler.rs b/services/chain/chain-network/src/sync/orphan_handler.rs
+index 1a4b5e3..ef58798 100644
+--- a/services/chain/chain-network/src/sync/orphan_handler.rs
++++ b/services/chain/chain-network/src/sync/orphan_handler.rs
+@@ -50,6 +50,9 @@ where
+     rejected_blocks: RejectedBlocks,
+     /// Waker to notify when new work is available
+     waker: Option<Waker>,
++    /// Monotonic enqueue counter (v12 sync fix): orders the queue so the
++    /// newest orphan is fetched first and the oldest is evicted when full.
++    next_seq: u64,
+     _phantom: std::marker::PhantomData<RuntimeServiceId>,
+ }
+ 
+@@ -66,6 +69,8 @@ pub struct OrphanInfo {
+     tip: HeaderId,
+     /// The latest immutable block
+     lib: HeaderId,
++    /// Enqueue order (v12 sync fix); higher is newer.
++    seq: u64,
+ }
+ 
+ impl OrphanInfo {
+@@ -74,12 +79,14 @@ impl OrphanInfo {
+         parent_id: Option<HeaderId>,
+         local_tip: HeaderId,
+         lib: HeaderId,
++        seq: u64,
+     ) -> Self {
+         Self {
+             orphan_id: block_id,
+             parent_id,
+             tip: local_tip,
+             lib,
++            seq,
+         }
+     }
+ }
+@@ -135,6 +142,7 @@ where
+             max_pending_orphans,
+             rejected_blocks: RejectedBlocks::new(max_rejected_cache_size),
+             waker: None,
++            next_seq: 0,
+             _phantom: std::marker::PhantomData,
+         }
+     }
+@@ -207,24 +215,39 @@ where
+             metrics::orphan_blocks_replaced_total();
+         }
+ 
++        // v12 sync fix: when the queue is full, evict the OLDEST queued
++        // orphan instead of refusing the new one. Upstream refused new
++        // orphans, so after a burst (peer churn, a stalled process) the queue
++        // stayed full of stale entries, each costing a peer timeout, while
++        // every fresh proposal and every polled tip was dropped: the node
++        // could not catch up for many minutes.
+         if self.pending_orphans_queue.len() >= self.max_pending_orphans.get() {
++            metrics::orphan_blocks_queue_full_total();
++            let Some(oldest) = self
++                .pending_orphans_queue
++                .values()
++                .min_by_key(|info| info.seq)
++                .map(|info| info.orphan_id)
++            else {
++                return Err(OrphanEnqueueError::QueueFull {
++                    limit: self.max_pending_orphans,
++                });
++            };
+             warn!(
+                 target: LOG_TARGET,
+                 queue_size_limit = self.max_pending_orphans.get(),
+-                cur_queue_size = self.pending_orphans_queue.len(),
+                 ?block_id,
+-                "Orphan block ignored due to queue size limit"
++                evicted = ?oldest,
++                "sync-fix: orphan queue full; evicted oldest queued orphan to make room"
+             );
+-
+-            metrics::orphan_blocks_queue_full_total();
+-            return Err(OrphanEnqueueError::QueueFull {
+-                limit: self.max_pending_orphans,
+-            });
++            self.remove_orphan(&oldest);
+         }
+ 
++        let seq = self.next_seq;
++        self.next_seq = self.next_seq.wrapping_add(1);
+         self.pending_orphans_queue.insert(
+             block_id,
+-            OrphanInfo::new(block_id, parent_id, current_tip, lib),
++            OrphanInfo::new(block_id, parent_id, current_tip, lib, seq),
+         );
+         debug!(
+             target: LOG_TARGET,
+@@ -243,7 +266,14 @@ where
+ 
+     fn dequeue_next_orphan(&mut self) -> Option<OrphanInfo> {
+         loop {
+-            let block_id = self.pending_orphans_queue.keys().next().copied()?;
++            // v12 sync fix: newest first. The most recent orphan is closest
++            // to the network tip; downloading its chain also resolves (and
++            // removes) older queued orphans on the same chain.
++            let block_id = self
++                .pending_orphans_queue
++                .values()
++                .max_by_key(|info| info.seq)
++                .map(|info| info.orphan_id)?;
+             let orphan_info = self.remove_orphan(&block_id)?;
+             if self
+                 .rejected_blocks
+@@ -851,11 +881,12 @@ mod tests {
+             );
+         }
+ 
++        // v12 sync fix: a full queue evicts its oldest entry instead of
++        // refusing the newest orphan.
+         let extra_orphan = [255u8; 32].into();
+-        assert!(matches!(
+-            downloader.enqueue_orphan(extra_orphan, None, TEST_TIP.into(), TEST_LIB.into()),
+-            Err(OrphanEnqueueError::QueueFull { .. })
+-        ));
++        downloader
++            .enqueue_orphan(extra_orphan, None, TEST_TIP.into(), TEST_LIB.into())
++            .unwrap();
+ 
+         assert_eq!(
+             downloader.pending_orphans_queue.len(),
+@@ -863,11 +894,34 @@ mod tests {
+         );
+ 
+         assert!(
+-            !downloader
++            downloader
+                 .pending_orphans_queue
+                 .iter()
+                 .any(|(key, _)| *key == extra_orphan)
+         );
++        assert!(
++            !downloader
++                .pending_orphans_queue
++                .contains_key(&added_orphans[0])
++        );
++    }
++
++    /// v12 sync fix: the newest queued orphan is fetched first.
++    #[tokio::test]
++    async fn test_dequeue_is_newest_first() {
++        let mut downloader = create_downloader();
++        let ids: Vec<HeaderId> = (1u8..=5).map(|i| [i; 32].into()).collect();
++        for id in &ids {
++            downloader
++                .enqueue_orphan(*id, None, TEST_TIP.into(), TEST_LIB.into())
++                .unwrap();
++        }
++        let order: Vec<HeaderId> = std::iter::from_fn(|| downloader.dequeue_next_orphan())
++            .map(|info| info.orphan_id)
++            .collect();
++        let mut expected = ids;
++        expected.reverse();
++        assert_eq!(order, expected);
+     }
+ 
+     #[tokio::test]
+diff --git a/services/chain/chain-network/src/sync/tip_poll.rs b/services/chain/chain-network/src/sync/tip_poll.rs
+index b0890d4..f5e037d 100644
+--- a/services/chain/chain-network/src/sync/tip_poll.rs
++++ b/services/chain/chain-network/src/sync/tip_poll.rs
+@@ -1,3 +1,4 @@
++use core::sync::atomic::{AtomicU32, Ordering};
+ use futures::StreamExt as _;
+ use lb_chain_service::{
+     Slot,
+@@ -6,6 +7,7 @@ use lb_chain_service::{
+ use lb_cryptarchia_sync::{HeaderId, TipResponse};
+ use lb_time_service::SlotTick;
+ use lb_utils::math::ProperFraction;
++
+ use tracing::{debug, warn};
+ 
+ use crate::{
+@@ -47,21 +49,47 @@ where
+     let info = lagging_local_info(cryptarchia, current_slot, params.lag_threshold_slots).await?;
+     metrics::tip_poll_triggered_total();
+ 
++    // v12 sync fix: widen the sample with each consecutive poll that found
++    // nothing usable while we are behind (5 -> 10 -> 20 -> 40 peers by
++    // default), so after a mass peer loss the node reaches the whole
++    // connected set instead of retrying the same few peers.
++    let misses = CONSECUTIVE_MISSES.load(Ordering::Relaxed);
++    let sample_size = widened_sample_size(params.max_peers, misses);
+     let tips: Vec<TipResponse> = network_adapter
+-        .sample_tips(params.max_peers)
++        .sample_tips(sample_size)
+         .await
+         .collect()
+         .await;
++    let answered = tips.len();
+ 
+     // Pick the most-advanced reported tip that is strictly ahead of us.
+     let Some((height, _, tip)) = select_catchup_tip(tips, info.height, info.lib_slot) else {
+-        debug!(
++        let misses = CONSECUTIVE_MISSES
++            .fetch_add(1, Ordering::Relaxed)
++            .saturating_add(1);
++        warn!(
+             target: LOG_TARGET,
+             local_height = info.height,
+-            "tip poll: no sampled peer reported a tip ahead of us and past the LIB slot"
++            local_slot = u64::from(info.slot),
++            current_slot,
++            sampled = sample_size,
++            answered,
++            misses,
++            "sync-fix: tip poll behind but no sampled peer reported a usable tip; widening next sample"
+         );
+         return None;
+     };
++    let previous_misses = CONSECUTIVE_MISSES.swap(0, Ordering::Relaxed);
++    if previous_misses > 0 {
++        warn!(
++            target: LOG_TARGET,
++            local_height = info.height,
++            peer_height = height,
++            sampled = sample_size,
++            previous_misses,
++            "sync-fix: tip poll found a peer tip after widening"
++        );
++    }
+ 
+     Some(PolledTip {
+         tip,
+@@ -70,6 +98,19 @@ where
+     })
+ }
+ 
++/// Consecutive lagging tip polls that found no usable peer tip (v12).
++static CONSECUTIVE_MISSES: AtomicU32 = AtomicU32::new(0);
++
++/// Upper bound on the widened tip-poll sample (v12).
++const MAX_WIDENED_SAMPLE: usize = 64;
++
++/// Sample size for the next tip poll: `base` doubled for every consecutive
++/// miss (at most three doublings), capped at [`MAX_WIDENED_SAMPLE`].
++fn widened_sample_size(base: usize, misses: u32) -> usize {
++    let widened = base.saturating_mul(1usize << misses.min(3));
++    widened.clamp(base, MAX_WIDENED_SAMPLE.max(base))
++}
++
+ /// Read the local chain info and return it only if the tip is lagging the
+ /// current slot by more than `lag_threshold_slots`. Returns `None` (and
+ /// logs) when the info can't be read or the node is keeping up.
+@@ -93,6 +134,7 @@ where
+     let tip_slot = u64::from(info.slot);
+     let lag = current_slot.saturating_sub(tip_slot);
+     if lag <= lag_threshold_slots {
++        CONSECUTIVE_MISSES.store(0, Ordering::Relaxed);
+         return None;
+     }
+ 
+@@ -182,6 +224,18 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn widened_sample_size_doubles_per_miss_and_is_capped() {
++        assert_eq!(widened_sample_size(5, 0), 5);
++        assert_eq!(widened_sample_size(5, 1), 10);
++        assert_eq!(widened_sample_size(5, 2), 20);
++        assert_eq!(widened_sample_size(5, 3), 40);
++        assert_eq!(widened_sample_size(5, 50), 40);
++        assert_eq!(widened_sample_size(20, 3), 64);
++        // A configured sample larger than the cap is never shrunk.
++        assert_eq!(widened_sample_size(100, 2), 100);
++    }
++
+     #[test]
+     fn select_catchup_tip_ignores_tips_at_or_below_local_height() {
+         let tips = vec![tip(10, 100, 1), tip(9, 200, 2)];
+diff --git a/services/pow/src/service.rs b/services/pow/src/service.rs
+index 6c757aa..bfedc6b 100644
+--- a/services/pow/src/service.rs
++++ b/services/pow/src/service.rs
+@@ -583,6 +583,11 @@ where
+         )
+         .await?;
+ 
++        // Tip slot at which each pending claim was first seen unsettled; drives
++        // re-claiming a ticket whose claim tx was lost on the way (see
++        // `requeue_unsettled_claims`). In memory only: after a restart every
++        // pending ticket starts counting afresh.
++        let mut pending_first_seen: HashMap<PowNullifier, Slot> = HashMap::new();
+         // Processed-block stream, watched to retire pending claims once their
+         // reward is observed as settled on chain.
+         let mut processed_blocks =
+@@ -747,7 +752,7 @@ where
+                 // A block was processed: retire any pending claim whose reward
+                 // note it minted (i.e. the claim has settled on chain).
+                 Some(processed_block) = processed_blocks.next() => {
+-                    retire_settled_claims(&cryptarchia_api, &mut state, &state_updater, processed_block, &settings.era_schedule).await;
++                    retire_settled_claims(&cryptarchia_api, &mut state, &mut pending_first_seen, &state_updater, processed_block, &settings.era_schedule).await;
+                 }
+                 // The clock entered a new slot: whether claims pay follows the
+                 // slot's era, and a slot-paced claim falls due once a whole
+@@ -1368,6 +1373,22 @@ where
+     // Such tickets are *kept* in `ready_to_claim` (a later reorg may restore
+     // their block); only the window check in `prune_expired_tickets` discards
+     // tickets for good.
++    // A ticket whose puzzle ticket the ledger already records as a nullifier
++    // has been paid (e.g. a re-claimed ticket whose first claim landed after
++    // all). Claiming it again would make the whole tx invalid, so retire it.
++    let spent = ledger_state.mantle_ledger().pow.nullifiers();
++    let before_spent = state.ready_to_claim.len();
++    state
++        .ready_to_claim
++        .retain(|ticket| !spent.contains_key(&ticket.claim.get_puzzle_ticket()));
++    let already_settled = before_spent - state.ready_to_claim.len();
++    if already_settled > 0 {
++        info!(target: LOG_TARGET, "Retired {already_settled} settled PoW claim(s) found already paid on chain");
++    }
++    if state.ready_to_claim.is_empty() {
++        return Ok(None);
++    }
++
+     let known_blocks = ledger_state.mantle_ledger().pow.block_slots();
+     let tickets: Vec<(UnsecuredZkKey, ClaimPowRewardOp)> = state
+         .ready_to_claim
+@@ -1518,6 +1539,7 @@ async fn respond_claimable_rewards<CryptarchiaService>(
+ async fn retire_settled_claims<CryptarchiaService>(
+     cryptarchia_api: &CryptarchiaServiceApi<CryptarchiaService>,
+     state: &mut PoWServiceState,
++    pending_first_seen: &mut HashMap<PowNullifier, Slot>,
+     state_updater: &StateUpdater<Option<PoWServiceState>>,
+     processed_block: Result<ProcessedBlockEvent, BroadcastStreamRecvError>,
+     era_schedule: &ServiceEraSchedule,
+@@ -1547,11 +1569,73 @@ async fn retire_settled_claims<CryptarchiaService>(
+             state.pending_to_claim.len()
+         );
+     }
+-    if expired + settled > 0 {
++    let requeued = requeue_unsettled_claims(
++        state,
++        pending_first_seen,
++        tip_slot,
++        era_schedule,
++        RECLAIM_AFTER_SLOTS,
++    );
++    if requeued > 0 {
++        info!(
++            target: LOG_TARGET,
++            "Re-queued {requeued} unsettled PoW claim(s) for a fresh claim tx; {} still pending",
++            state.pending_to_claim.len()
++        );
++    }
++    if expired + settled + requeued > 0 {
+         state_updater.update(Some(state.clone()));
+     }
+ }
+ 
++/// Slots a published claim may stay unsettled before its ticket is claimed
++/// again, while its reward window is still open.
++///
++/// A claim normally settles within a few slots to ~40 slots. One that has not
++/// after this many was most likely lost on the way (Blend queue jam, dropped
++/// payload, a block that did not make it); left alone its reward expires with
++/// the window (`slot_window`, 100 slots). Re-claiming is safe: the ledger
++/// records the puzzle ticket as a nullifier, so at most one claim per ticket is
++/// ever paid, and tickets already settled are filtered out before a new claim
++/// tx is built (see `claim_ready_rewards`).
++const RECLAIM_AFTER_SLOTS: u64 = 45;
++
++/// Moves pending tickets back to the ready set once their claim has stayed
++/// unsettled for `reclaim_after` slots, if their reward window is still open.
++///
++/// Returns how many tickets were moved.
++fn requeue_unsettled_claims(
++    state: &mut PoWServiceState,
++    pending_first_seen: &mut HashMap<PowNullifier, Slot>,
++    tip_slot: Slot,
++    era_schedule: &ServiceEraSchedule,
++    reclaim_after: u64,
++) -> usize {
++    let pending: HashSet<PowNullifier> = state
++        .pending_to_claim
++        .iter()
++        .map(|ticket| ticket.claim.get_puzzle_ticket())
++        .collect();
++    pending_first_seen.retain(|nullifier, _| pending.contains(nullifier));
++
++    let mut kept = Vec::with_capacity(state.pending_to_claim.len());
++    let mut requeued = 0;
++    for ticket in state.pending_to_claim.drain(..) {
++        let nullifier = ticket.claim.get_puzzle_ticket();
++        let first_seen = *pending_first_seen.entry(nullifier).or_insert(tip_slot);
++        let waited = u64::from(tip_slot).saturating_sub(u64::from(first_seen));
++        if waited >= reclaim_after && is_within_reward_window(ticket.block_slot, tip_slot, reward_window(era_schedule, ticket.block_slot)) {
++            pending_first_seen.remove(&nullifier);
++            state.ready_to_claim.push(ticket);
++            requeued += 1;
++        } else {
++            kept.push(ticket);
++        }
++    }
++    state.pending_to_claim = kept;
++    requeued
++}
++
+ /// Retires pending tickets whose reward has settled on chain, detected by a
+ /// [`TxEventPayload::PoWRewardClaimed`] event in the just-processed `block_id`.
+ ///
+@@ -1980,7 +2064,7 @@ mod tests {
+         PoWServiceState, build_reward_claim_tx_inner, build_search_pool, change_outputs,
+         claim_tx_size, claimable_rewards_info, estimate_reward_claim_fee, max_claims_by_ops,
+         max_claims_by_payload_size, neediest_target, prune_expired_tickets, push_reward_claim_ops,
+-        replace_search_pool_if_resized, slot_period_elapsed, transfer_ops,
++        replace_search_pool_if_resized, requeue_unsettled_claims, slot_period_elapsed, transfer_ops,
+     };
+     use crate::{
+         test_utils::{GAS_PROFILE, PAYLOAD_BODY_SIZE, era_schedule},
+@@ -2687,4 +2771,36 @@ mod tests {
+         assert!(!Arc::ptr_eq(&search_pool, &original_pool));
+         assert_eq!(search_pool.current_num_threads(), 2);
+     }
++
++    #[test]
++    fn an_unsettled_claim_is_claimed_again_while_its_window_is_open() {
++        let mut state = PoWServiceState {
++            ready_to_claim: vec![],
++            pending_to_claim: vec![winning_ticket(100)],
++        };
++        let mut first_seen = HashMap::new();
++        // First processed block after the claim: starts the clock.
++        assert_eq!(requeue_unsettled_claims(&mut state, &mut first_seen, Slot::new(110), &era_schedule(&[SLOT_WINDOW]), 45), 0);
++        assert_eq!(state.pending_to_claim.len(), 1);
++        // 44 slots later: still waiting.
++        assert_eq!(requeue_unsettled_claims(&mut state, &mut first_seen, Slot::new(154), &era_schedule(&[SLOT_WINDOW]), 45), 0);
++        // 45 slots later, window (100..=200) still open: claimed again.
++        assert_eq!(requeue_unsettled_claims(&mut state, &mut first_seen, Slot::new(155), &era_schedule(&[SLOT_WINDOW]), 45), 1);
++        assert!(state.pending_to_claim.is_empty());
++        assert_eq!(state.ready_to_claim.len(), 1, "the ticket is ready to be claimed again");
++        assert!(first_seen.is_empty());
++    }
++
++    #[test]
++    fn an_unsettled_claim_past_its_window_is_not_claimed_again() {
++        let mut state = PoWServiceState {
++            ready_to_claim: vec![],
++            pending_to_claim: vec![winning_ticket(100)],
++        };
++        let mut first_seen = HashMap::new();
++        requeue_unsettled_claims(&mut state, &mut first_seen, Slot::new(160), &era_schedule(&[SLOT_WINDOW]), 45);
++        // 45 slots on is slot 205: past 100 + 100, nothing to gain.
++        assert_eq!(requeue_unsettled_claims(&mut state, &mut first_seen, Slot::new(205), &era_schedule(&[SLOT_WINDOW]), 45), 0);
++        assert!(state.ready_to_claim.is_empty());
++    }
+ }
+diff --git a/tracing/src/logging/local.rs b/tracing/src/logging/local.rs
+index 0f65303..77ccc19 100644
+--- a/tracing/src/logging/local.rs
++++ b/tracing/src/logging/local.rs
+@@ -169,7 +169,15 @@ where
+     builder = builder.rotation(rotation);
+ 
+     if let AppenderType::Rolling(_) = file_config.appender_type {
+-        builder = builder.latest_symlink(format!("{prefix_str}.latest"));
++        // A `<prefix>.latest` symlink needs SeCreateSymbolicLinkPrivilege on
++        // Windows (an elevated token or Developer Mode); without it the build
++        // below fails with os error 1314 and the node never starts. Normal
++        // Windows users (e.g. running the node inside Logos Basecamp) have
++        // neither, so the convenience link is Unix-only.
++        #[cfg(not(windows))]
++        {
++            builder = builder.latest_symlink(format!("{prefix_str}.latest"));
++        }
+         if let RetentionType::MaxFiles { max_files } = retention {
+             builder = builder.max_log_files(max_files);
+         }

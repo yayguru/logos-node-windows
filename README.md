@@ -37,9 +37,9 @@ Maintainer: OPDE.
 > say what the software is compatible with. For official software and support, see
 > [logos-blockchain/logos-blockchain](https://github.com/logos-blockchain/logos-blockchain).
 
-Current release: **build 14** (panel fix on top of build 13), bundling `logos-blockchain-node` **0.4.0** (upstream tag `0.4.0`, commit `445493b`) for Logos
-testnet v0.4.0 (hard fork on 7 Dec 2026, 16:10 CET), with `build/patches/node-0.4.0-v13.patch` (the build 11 Blend claim fix and
-PoW re-claim ported to 0.4.0). Existing installs update with menu **U** or the desktop shortcut **Update Logos Node**. See [CHANGELOG.md](CHANGELOG.md).
+Current release: **build 15** (chain sync fix), bundling `logos-blockchain-node` **0.4.0** (upstream tag `0.4.0`, commit `445493b`) for Logos
+testnet v0.4.0 (hard fork on 7 Dec 2026, 16:10 CET), with `build/patches/node-0.4.0-v15.patch` (the build 11 Blend claim fix and
+PoW re-claim ported to 0.4.0, plus the build 15 chain-network sync fix). Existing installs update with menu **U** or the desktop shortcut **Update Logos Node**. See [CHANGELOG.md](CHANGELOG.md).
 
 > **Naming note.** Builds 1 to 8 were called "LogosMiner". Build 9 renames the launcher to `LogosNode.bat`, the settings
 > file to `logos-node.ini` and the zip to `LogosNode-win64-<version>.zip`. Existing installs are migrated in place by the
@@ -49,7 +49,7 @@ PoW re-claim ported to 0.4.0). Existing installs update with menu **U** or the d
 ## What is in the zip
 | Component | Source | Licence |
 |---|---|---|
-| `bin\logos-blockchain-node.exe` | upstream node, tag `0.4.0` + `build/patches/node-0.4.0-v13.patch`, built with MinGW-w64 | MIT OR Apache-2.0 (statically links rapidsnark and GMP, LGPL-3.0) |
+| `bin\logos-blockchain-node.exe` | upstream node, tag `0.4.0` + `build/patches/node-0.4.0-v15.patch`, built with MinGW-w64 | MIT OR Apache-2.0 (statically links rapidsnark and GMP, LGPL-3.0) |
 | `bin\lxpost.exe` | [`lxpost/`](lxpost) in this repo: builds and signs transfers and inscriptions locally | MIT OR Apache-2.0 |
 | `panel.ps1`, `LogosNode.bat`, `logos-node.ini` | [`app/`](app) in this repo | MIT |
 | MinGW runtime DLLs | MSYS2 / GCC | GPL-3.0 with GCC Runtime Library Exception, winpthreads licence |
@@ -119,19 +119,20 @@ In short:
 1. Install MSYS2 (`base-devel git unzip mingw-w64-x86_64-{toolchain,cmake,nasm,clang,protobuf}`) and rustup with a gnu host.
 2. `build/01-rapidsnark.sh`: build rapidsnark and GMP with the circuits repo's Windows recipe (`build/rapidsnark-windows/`).
 3. Extract the logos-blockchain-circuits v0.5.7 Windows tarball, then run `build/02-*.sh` and `build/03-*.sh` so the shipped `.lib` files link with gnu ld.
-4. `build/04-node-source.sh`: check out tag `0.4.0` and apply `build/patches/rust-rapidsnark-windows.patch` and `build/patches/node-0.4.0-v13.patch` (`TAG=0.3.4` applies the old v11 + v12 patches).
+4. `build/04-node-source.sh`: check out tag `0.4.0` and apply `build/patches/rust-rapidsnark-windows.patch` and `build/patches/node-0.4.0-v15.patch` (`TAG=0.3.4` applies the old v11 + v12 patches).
 5. `build/05-build-node.ps1`: `cargo build -p logos-blockchain-node --release`.
 6. `build/06-build-lxpost.sh`, then `build/07-pack.sh` to assemble the zip (and a signed update folder if you hold a signing key).
 
 Node-side changes: the rust-rapidsnark patch (a `c_ulong` cast, long is 32-bit on Windows, and trimming NUL padding from the
-proof string) and `build/patches/node-0.4.0-v13.patch` (Blend proposal/claim queue fix, PoW re-claim, no `.latest` log symlink on
-Windows, channel/SDP C API for the Basecamp module). Nothing else in the node source is modified.
+proof string) and `build/patches/node-0.4.0-v15.patch` (Blend proposal/claim queue fix, PoW re-claim, no `.latest` log symlink on
+Windows, channel/SDP C API for the Basecamp module, and from build 15 the chain-network sync fix: orphan queue, full
+block download of proposals that cannot be rebuilt, wider tip poll). Nothing else in the node source is modified.
 
 ## Is it open source?
 Yes, with these limits stated plainly:
 - **Everything in this repo is open source**: the panel, launcher, updater, `lxpost`, build scripts and the
   node patches (MIT; `lxpost` MIT OR Apache-2.0). The node is the upstream source plus
-  `build/patches/rust-rapidsnark-windows.patch` and `build/patches/node-0.4.0-v13.patch`.
+  `build/patches/rust-rapidsnark-windows.patch` and `build/patches/node-0.4.0-v15.patch`.
 - **LGPL components (rapidsnark, GMP) are statically linked.** To meet LGPL-3.0, the exact sources and build
   recipe are in `build/` (`01-rapidsnark.sh`, `build/rapidsnark-windows/`), and you can relink the node against your own
   build of them using the steps in [build/BUILDING.md](build/BUILDING.md). Corresponding source is also available on request

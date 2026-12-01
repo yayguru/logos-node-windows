@@ -4,6 +4,20 @@ Unofficial Windows build of the Logos blockchain node. Build numbers are this pr
 Builds 1 to 7 were released before this repository was public (build 6 was the first signed-update release).
 Times are approximate. Builds 1 to 7 bundle node 0.3.2.
 
+## Build 15 (2026-12-01), node 0.4.0 with a chain sync fix
+A node could stop following the tip for 9 to 29 minutes (sometimes longer) after a stall, a pause of the machine or a
+burst of out-of-order blocks: the orphan queue filled up and then ignored new blocks, proposals that could not be rebuilt
+were dropped, and the tip poll kept asking the same few peers. Build 15 changes only `services/chain/chain-network`
+(`build/patches/node-0.4.0-v15.patch` = the build 13 patch plus this fix; the same change has run on the maintainer's
+Linux nodes since 1 Dec 2026):
+- **Orphan queue:** when full, the oldest queued orphan is evicted instead of ignoring the new block; the newest orphans
+  are fetched first.
+- **Proposals that cannot be rebuilt** from the local mempool are queued for a full block download instead of dropped.
+- **Tip poll:** tops up and widens its peer sample (with backoff) when the sampled peers do not move the tip.
+- New `sync-fix:` warning lines in the node log show when one of these paths runs.
+- Panel: build number 15. lxpost and the DLLs are the same as build 13. The update replaces the node exe, so the node
+  restarts once and replays its database (a few minutes) before it answers again; mining comes back by itself.
+
 ## Build 14 (2026-12-01), panel only: no false rollback while node 0.4.0 replays its chain
 Node 0.4.0 replays its stored blocks before its API answers (`found N stored blocks to replay during chain recovery`).
 On a large database that takes minutes, so an update could time out after 6 minutes and roll back a healthy node.

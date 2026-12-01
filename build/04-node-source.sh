@@ -10,11 +10,11 @@ REV=$(grep -A2 'name = "rust-rapidsnark"' logos-blockchain/Cargo.lock | sed -n '
 [ -d rust-rapidsnark ] || git clone https://github.com/logos-blockchain/logos-blockchain-rust-rapidsnark.git rust-rapidsnark
 ( cd rust-rapidsnark && git checkout -q "$REV" && (git apply --check "$HERE/patches/rust-rapidsnark-windows.patch" 2>/dev/null && git apply "$HERE/patches/rust-rapidsnark-windows.patch" || echo "patch already applied?") )
 cd logos-blockchain
-# Build 13: node 0.4.0 + the Windows patch (non-Windows-only .latest log symlink, build-11 Blend proposal budget,
+# Build 15: node 0.4.0 + the Windows patch (build 15 adds the chain-network sync fix to the build 13 patch: non-Windows-only .latest log symlink, build-11 Blend proposal budget,
 # PoW re-claim of unsettled claims on the 0.4.0 era schedule, channel/SDP C API). The memfix and leadership changes of
 # the 0.3.4 patches are upstream in 0.4.0. For TAG=0.3.4 the old v11 + v12-memfix patches are applied instead.
 if [ "$TAG" = "0.4.0" ]; then
-  NODE_PATCH="$HERE/patches/node-0.4.0-v13.patch"
+  NODE_PATCH="$HERE/patches/node-0.4.0-v15.patch"
   if git apply --check "$NODE_PATCH" 2>/dev/null; then git apply "$NODE_PATCH"; else echo "node patch already applied?"; fi
 else
   NODE_PATCH="$HERE/patches/node-0.3.4-v11.patch"
