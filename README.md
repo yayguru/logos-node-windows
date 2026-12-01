@@ -5,7 +5,7 @@
 </p>
 
 [![Release](https://img.shields.io/github/v/release/yayguru/logos-node-windows?label=release)](https://github.com/yayguru/logos-node-windows/releases/latest)
-[![Node](https://img.shields.io/badge/logos--blockchain--node-0.3.4-blue)](https://github.com/logos-blockchain/logos-blockchain/releases/tag/0.3.4)
+[![Node](https://img.shields.io/badge/logos--blockchain--node-0.4.0-blue)](https://github.com/logos-blockchain/logos-blockchain/releases/tag/0.4.0)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-informational)
 ![Network](https://img.shields.io/badge/network-testnet-orange)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -41,8 +41,9 @@ Unzip, double-click `LogosNode.bat`, and pick **full node** or **mine only** (ou
 > say what the software is compatible with. For official software and support, see
 > [logos-blockchain/logos-blockchain](https://github.com/logos-blockchain/logos-blockchain).
 
-Current release: **build 11**, bundling `logos-blockchain-node` **0.3.4** (upstream tag `0.3.4`, commit `f7ab0323`) with
-`build/patches/node-0.3.4-v11.patch` (PoW claims no longer stall behind this node's own block proposal). See [CHANGELOG.md](CHANGELOG.md).
+Current release: **build 13**, bundling `logos-blockchain-node` **0.4.0** (upstream tag `0.4.0`, commit `445493b`) for Logos
+testnet v0.4.0 (hard fork on 7 Dec 2026, 16:10 CET), with `build/patches/node-0.4.0-v13.patch` (the build 11 Blend claim fix and
+PoW re-claim ported to 0.4.0). Existing installs update with menu **U** or the desktop shortcut **Update Logos Node**. See [CHANGELOG.md](CHANGELOG.md).
 
 > **Naming note.** Builds 1 to 8 were called "LogosMiner". Build 9 renames the launcher to `LogosNode.bat`, the settings
 > file to `logos-node.ini` and the zip to `LogosNode-win64-<version>.zip`. Existing installs are migrated in place by the
@@ -52,7 +53,7 @@ Current release: **build 11**, bundling `logos-blockchain-node` **0.3.4** (upstr
 ## What is in the zip
 | Component | Source | Licence |
 |---|---|---|
-| `bin\logos-blockchain-node.exe` | upstream node, tag `0.3.4`, built with MinGW-w64 | MIT OR Apache-2.0 (statically links rapidsnark and GMP, LGPL-3.0) |
+| `bin\logos-blockchain-node.exe` | upstream node, tag `0.4.0` + `build/patches/node-0.4.0-v13.patch`, built with MinGW-w64 | MIT OR Apache-2.0 (statically links rapidsnark and GMP, LGPL-3.0) |
 | `bin\lxpost.exe` | [`lxpost/`](lxpost) in this repo: builds and signs transfers and inscriptions locally | MIT OR Apache-2.0 |
 | `panel.ps1`, `LogosNode.bat`, `logos-node.ini` | [`app/`](app) in this repo | MIT |
 | MinGW runtime DLLs | MSYS2 / GCC | GPL-3.0 with GCC Runtime Library Exception, winpthreads licence |
@@ -65,7 +66,7 @@ Current release: **build 11**, bundling `logos-blockchain-node` **0.3.4** (upstr
 - Auto-claim of mining rewards with no balance cap. The node default of 2,000,000,000 is raised to the maximum. Manual claim is also available.
 - Wallet balance, **Send** and **Receive** coins, and **Inscribe** text, images or files on-chain. Every action shows the exact fee and needs
   a typed confirmation. A `--dry-run` mode is available.
-- **Signed updates** (menu U): downloads only changed files, checks every hash and the release signature, backs up the old files,
+- **Signed updates** (menu U, or the desktop shortcut **Update Logos Node** from build 13): downloads only changed files, checks every hash and the release signature, backs up the old files,
   and rolls back automatically if the new node does not come up. Manual rollback is also available.
 - Node 0.3.4 config migration: on first start the node converts `data\user_config.yaml` and keeps `user_config.yaml.0.3.2.bak`.
   The panel runs `--check-config` before every start, and its rollback restores the matching config.
@@ -122,18 +123,19 @@ In short:
 1. Install MSYS2 (`base-devel git unzip mingw-w64-x86_64-{toolchain,cmake,nasm,clang,protobuf}`) and rustup with a gnu host.
 2. `build/01-rapidsnark.sh`: build rapidsnark and GMP with the circuits repo's Windows recipe (`build/rapidsnark-windows/`).
 3. Extract the logos-blockchain-circuits v0.5.7 Windows tarball, then run `build/02-*.sh` and `build/03-*.sh` so the shipped `.lib` files link with gnu ld.
-4. `build/04-node-source.sh`: check out tag `0.3.4` and apply `build/patches/rust-rapidsnark-windows.patch`.
+4. `build/04-node-source.sh`: check out tag `0.4.0` and apply `build/patches/rust-rapidsnark-windows.patch` and `build/patches/node-0.4.0-v13.patch` (`TAG=0.3.4` applies the old v11 + v12 patches).
 5. `build/05-build-node.ps1`: `cargo build -p logos-blockchain-node --release`.
 6. `build/06-build-lxpost.sh`, then `build/07-pack.sh` to assemble the zip (and a signed update folder if you hold a signing key).
 
-The only node-side change is the rust-rapidsnark patch: a `c_ulong` cast (long is 32-bit on Windows) and trimming NUL padding
-from the proof string. Nothing else in the node source is modified.
+Node-side changes: the rust-rapidsnark patch (a `c_ulong` cast, long is 32-bit on Windows, and trimming NUL padding from the
+proof string) and `build/patches/node-0.4.0-v13.patch` (Blend proposal/claim queue fix, PoW re-claim, no `.latest` log symlink on
+Windows, channel/SDP C API for the Basecamp module). Nothing else in the node source is modified.
 
 ## Is it open source?
 Yes, with these limits stated plainly:
 - **Everything in this repo is open source**: the panel, launcher, updater, `lxpost`, build scripts and the
-  node patch (MIT; `lxpost` MIT OR Apache-2.0). The node is the unmodified upstream source plus
-  `build/patches/rust-rapidsnark-windows.patch`.
+  node patches (MIT; `lxpost` MIT OR Apache-2.0). The node is the upstream source plus
+  `build/patches/rust-rapidsnark-windows.patch` and `build/patches/node-0.4.0-v13.patch`.
 - **LGPL components (rapidsnark, GMP) are statically linked.** To meet LGPL-3.0, the exact sources and build
   recipe are in `build/` (`01-rapidsnark.sh`, `build/rapidsnark-windows/`), and you can relink the node against your own
   build of them using the steps in [build/BUILDING.md](build/BUILDING.md). Corresponding source is also available on request
@@ -142,8 +144,7 @@ Yes, with these limits stated plainly:
   the release byte for byte (toolchain versions and timestamps are not pinned). Trust rests on the published hashes and the
   signed update manifest.
 - **Binaries are not code-signed** (no Authenticode certificate), so SmartScreen warns on first run.
-- **`lxpost.exe` in builds 8 and 9 was built against the 0.3.2 node crates** (the transaction format it uses did not change in 0.3.4).
-  It will be rebuilt against 0.3.4 in a later build.
+- **`lxpost.exe` in build 13 is built against the 0.4.0 node crates** (builds 8 to 11 used the 0.3.2 crates).
 
 ## Help, bugs and ideas
 - Bugs and feature requests: [open an issue](https://github.com/yayguru/logos-node-windows/issues/new/choose) (please include the build

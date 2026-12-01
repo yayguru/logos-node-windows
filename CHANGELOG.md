@@ -4,6 +4,28 @@ Unofficial Windows build of the Logos blockchain node. Build numbers are this pr
 Builds 1 to 7 were released before this repository was public (build 6 was the first signed-update release).
 Times are approximate. Builds 1 to 7 bundle node 0.3.2.
 
+## Build 13 (2026-12-01), node 0.4.0 for testnet v0.4.0
+Logos testnet v0.4.0 is a hard fork at **7 Dec 2026, 16:10 CET** (epoch 17, slot 5,100,000). Nodes older than 0.4.0 stop
+following the chain then, so every install must be on build 13 before that time.
+- **Node:** upstream tag `0.4.0` (commit `445493b`) with `build/patches/node-0.4.0-v13.patch`:
+  - the build 11 Blend fix (a waiting own block proposal no longer holds the PoW claims queued behind it; stale proposals
+    and dead claims are dropped) and the PoW re-claim of unsettled claims, ported to the 0.4.0 era schedule;
+  - no `.latest` log symlink on Windows; the channel/SDP C API used by the Basecamp module.
+  - The 0.3.4 memory fix (build 12) and the leadership/epoch changes are upstream in 0.4.0, so those patches are dropped.
+- **Data:** keys, wallet and `user_config.yaml` carry over unchanged (checked with `--check-config`). The node writes a
+  new database next to the old one, so the first start re-syncs (about 20 minutes) and then bootstraps (about 1 hour)
+  before the helper switches mining on.
+- **lxpost:** rebuilt against the 0.4.0 crates (0.4.0 gas profile for the fee preview).
+- **Panel:** build number 13; banner says node 0.4.0. New desktop shortcut **Update Logos Node** (created once; delete it
+  and it is not recreated): one click checks the signed manifest and installs a newer build with the same verification,
+  backup and automatic rollback as menu U, then opens the new panel. Command line: `LogosNode.bat --update-button`.
+- **Update sources:** the panel now checks the signed manifest on the newest GitHub release *and* logos.ulti.mom, and
+  takes the higher valid build (same release key for both). An `update_url` in the .ini still overrides both.
+- **Builds 6 to 12:** update with menu U when logos.ulti.mom carries build 13, or put `Update-LogosNode-v13.bat` (release
+  asset) into the node folder and double-click it: it runs that folder's own signed updater against the build 13 manifest on
+  GitHub and then puts the settings file back unchanged.
+- No restart watchdog.
+
 ## Panel update for Basecamp API (2026-11-14), no new node binary
 The control panel now treats the node as usable for **balance and inscriptions** when
 `http://127.0.0.1:<http port>` answers, even if the process is Basecamp's `logos_host`

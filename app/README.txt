@@ -1,5 +1,5 @@
-Logos Node for Windows (unofficial) - the Logos blockchain full node 0.3.4 for Windows, native, no WSL (build 11)
-Build 11: PoW claims no longer wait behind this node's own block proposal (the "claims stop after my block" jam). Unsettled claims are re-sent while their window is open. Covered by tests; not yet seen live across an own block proposal. Клеймы больше не стоят за собственным блоком; проверено тестами, на живом блоке ещё не подтверждено.
+Logos Node for Windows (unofficial, maintainer OPDE) - the Logos blockchain full node 0.4.0 for Windows, native, no WSL (build 13)
+Build 13: node 0.4.0 for Logos testnet v0.4.0 (hard fork 7 Dec 2026, 16:10 CET; older nodes stop following the chain then). Keys, wallet and settings carry over; the node builds a new database next to the old one, so the first start re-syncs (about 20 min) and then bootstraps (about 1 h) before mining starts by itself. Keeps the build 11 Blend claim fix and the PoW re-claim, ported to 0.4.0. New desktop shortcut "Update Logos Node" = one-click signed update. Нода 0.4.0 для testnet v0.4.0 (хардфорк 7 дек 16:10 CET). Ключи и настройки сохраняются, база синхронизируется заново (~20 мин + ~1 ч bootstrap), майнинг включится сам.
 
 Community build; not made or endorsed by the Logos team. Formerly called "LogosMiner" (builds 1-8).
 
@@ -65,11 +65,11 @@ Upgrading from LogosMiner (build 6, 7 or 8): just use menu U (or LogosMiner.bat 
 
 What is inside / where it comes from:
 - bin\logos-blockchain-node.exe: there is no official Windows release of the node, so this is a community build of the official
-  logos-blockchain source at tag 0.3.4 (commit f7ab0323), built with MSYS2 MinGW-w64 (x86_64-pc-windows-gnu). It is NOT an official
-  Logos binary and is not code-signed. One small local patch is needed on Windows, in rust-rapidsnark: c_ulong cast (32-bit long
-  on Windows) and trimming the NUL padding of the proof string (without it the node panicked when going Online). The earlier
-  startup-wait patch is no longer needed (0.3.4 has no such timeout). No other node source changes;
-  rapidsnark + GMP were built with the circuits repo's Windows build recipe.
+  logos-blockchain source at tag 0.4.0 (commit 445493b), built with MSYS2 MinGW-w64 (x86_64-pc-windows-gnu). It is NOT an official
+  Logos binary and is not code-signed. Local patches: rust-rapidsnark (c_ulong cast, 32-bit long on Windows; trimming the NUL
+  padding of the proof string) and build/patches/node-0.4.0-v13.patch (Blend: a waiting own block proposal no longer holds the
+  PoW claims behind it; PoW: unsettled claims are re-sent while their window is open; no '.latest' log symlink on Windows;
+  channel/SDP C API used by the Basecamp module). rapidsnark + GMP were built with the circuits repo's Windows build recipe.
 - bin\lxpost.exe: small helper used by Inscribe and Send to build/sign transactions locally (keys never leave this PC).
 - bin\libgcc_s_seh-1.dll, libstdc++-6.dll, libwinpthread-1.dll: unmodified MSYS2 runtime DLLs (byte-identical to MSYS2 packages
   libgcc/libstdc++ 16.2.0-6 and libwinpthread 14.0.0.r426-2).
