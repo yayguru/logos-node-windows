@@ -37,7 +37,7 @@ Maintainer: OPDE.
 > say what the software is compatible with. For official software and support, see
 > [logos-blockchain/logos-blockchain](https://github.com/logos-blockchain/logos-blockchain).
 
-Current release: **build 13**, bundling `logos-blockchain-node` **0.4.0** (upstream tag `0.4.0`, commit `445493b`) for Logos
+Current release: **build 14** (panel fix on top of build 13), bundling `logos-blockchain-node` **0.4.0** (upstream tag `0.4.0`, commit `445493b`) for Logos
 testnet v0.4.0 (hard fork on 7 Dec 2026, 16:10 CET), with `build/patches/node-0.4.0-v13.patch` (the build 11 Blend claim fix and
 PoW re-claim ported to 0.4.0). Existing installs update with menu **U** or the desktop shortcut **Update Logos Node**. See [CHANGELOG.md](CHANGELOG.md).
 

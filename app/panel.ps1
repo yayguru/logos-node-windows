@@ -40,7 +40,7 @@ $Data = Join-Path $Root 'data'
 $Ucfg = Join-Path $Data 'user_config.yaml'
 $Log  = Join-Path $Data 'node.log'
 $env:Path = (Join-Path $Root 'bin') + ';' + $env:Path
-$BuildNo = 13; $BuildName = 'v13'          # bumped on every release; the updater compares this number with the manifest
+$BuildNo = 14; $BuildName = 'v14'          # bumped on every release; the updater compares this number with the manifest
 $PauseFile = Join-Path $Data 'mining.paused' # exists = you pressed "Stop mining" (menu 5); the background helper then leaves mining off
 
 # CPU facts. Mining speed is limited by CPU threads, NOT by RAM (a thread needs very little memory).
@@ -378,6 +378,10 @@ function Start-Node {
       if (Api '/cryptarchia/info') { $up = $true; break }
     }
     Write-Host ''
+    if (-not $up -and -not $np.HasExited -and (Log-Replaying)) {
+      Write-Host 'The node is still replaying its stored chain (a big database takes several minutes after a restart or update). Its API answers when that is done, and the background helper then switches mining on. Check menu 3 later.' -ForegroundColor Yellow
+      if (-not (Arm-Running)) { Start-Detached '--arm' }; return
+    }
     if (-not $up) { Show-StartFailure $np $c; return }
   }
   if (Api '/cryptarchia/info') {
@@ -1386,10 +1390,16 @@ function Stop-For-Update {   # returns $true when no node process is left
   for ($i=0; $i -lt 15; $i++) { if (-not (Node-Proc)) { return $true }; Start-Sleep 1 }
   [bool](-not (Node-Proc))
 }
+# Node 0.4.0 replays its stored blocks before the API answers (minutes on a big database). That is a healthy start, not a failure.
+function Log-Replaying { [bool](Select-String -Path $Log -SimpleMatch -Pattern 'to replay during chain recovery' -ErrorAction SilentlyContinue | select -First 1) }
 function Start-After-Update {   # starts the node with the (new) panel file in a detached process; $true when the API answers
   Say '  Starting the node with the updated files (this can take a few minutes)...' Cyan
   Start-Detached '--start'
   for ($i=0; $i -lt 180; $i++) { Start-Sleep 2; if ((Node-Proc) -and (Api '/cryptarchia/info' 'GET' 15)) { return $true } }
+  if ((Node-Proc) -and (Log-Replaying)) {
+    Say '  The node is replaying its stored chain (a big database takes a while). Waiting for it, up to 60 more minutes...' Yellow
+    for ($i=0; $i -lt 360; $i++) { Start-Sleep 10; if (-not (Node-Proc)) { return $false }; if (Api '/cryptarchia/info' 'GET' 15) { return $true } }
+  }
   $false
 }
 function Update-Menu([switch]$CheckOnly, [switch]$Yes) {
