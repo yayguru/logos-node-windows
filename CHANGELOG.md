@@ -4,6 +4,22 @@ Unofficial Windows build of the Logos blockchain node. Build numbers are this pr
 Builds 1 to 7 were released before this repository was public (build 6 was the first signed-update release).
 Times are approximate. Builds 1 to 7 bundle node 0.3.2.
 
+## Build 16 (2026-12-02), node 0.4.0 with a second chain sync fix
+Build 15 still let a node sit behind the network for up to ~16 minutes: the node downloads missing blocks one request at a
+time, and that request asked many peers at once and waited until every one of them had answered or failed, with no time
+limit. One peer that never answered held the download for minutes, while each newly reported tip was refused as
+"already in the queue". Build 16 changes only `services/chain/chain-network` again (`build/patches/node-0.4.0-v16.patch` =
+the build 15 patch plus this fix; the same change runs on the maintainer's Linux nodes since 2 Dec 2026):
+- **Time limits:** 12 s per peer, 30 s per download request, and an open block stream that stops sending for 45 s is
+  released, so one silent peer can no longer hold the block download.
+- **Retries with other peers:** a failed download is queued again (after a short back-off) and peers that just failed are
+  skipped for a while; peers that just reported a tip are asked first. After 3 failed attempts the block is dropped until
+  a peer reports it again.
+- **Re-reported blocks:** a block that is already queued and is reported again is moved to the front instead of refused.
+- More `sync-fix:` lines in the node log (`re-queued for another peer`, `block stream stalled`, `refreshed queued peer tip`).
+- Panel: build number 16. lxpost and the DLLs are the same as build 13. The update replaces the node exe, so the node
+  restarts once and replays its database (a few minutes) before it answers again; mining comes back by itself.
+
 ## Build 15 (2026-12-01), node 0.4.0 with a chain sync fix
 A node could stop following the tip for 9 to 29 minutes (sometimes longer) after a stall, a pause of the machine or a
 burst of out-of-order blocks: the orphan queue filled up and then ignored new blocks, proposals that could not be rebuilt
